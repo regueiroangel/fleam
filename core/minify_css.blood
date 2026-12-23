@@ -1,0 +1,1795 @@
+/// Style sheet minification, a port of csso: clean, shorten values, then restructure rules.
+namespace fleam
+
+@derive(Copy, Eq)
+pub enum KeepComments { All, First, None }
+
+@derive(Copy)
+pub struct MinifyOptions {
+    pub restructure: bool = true
+    pub force_media_merge: bool = false
+    /// Which `/*! … */` comments stay.
+    pub comments: KeepComments = .All
+}
+
+/// What the document uses; `None` switches the filter off.
+pub struct CssUsage {
+    pub tags: Option<Map<u32, bool>>
+    pub ids: Option<Map<u32, bool>>
+    pub classes: Option<Map<u32, bool>>
+}
+
+pub struct CssMinifier {
+    pub c: Css
+    pub o: CssOut
+    ids: Names
+    scratch: std.bytes.Bytes
+    /// Per chunk: may `@import` still come?
+    imports_ok: bool
+    /// Set when a rule holds something csso would lose or choke on.
+    foreign: bool
+    unique: u32
+}
+
+pub fn CssMinifier.new() -> CssMinifier {
+    CssMinifier { c: Css.new(false), o: CssOut.new(false), ids: Names.new(), scratch: std.bytes.Bytes.new(), imports_ok: true, foreign: false, unique: 0 }
+}
+
+/// The nodes around the one being visited.
+@derive(Copy)
+struct Around { sheet: u32, atrule: u32, prelude: bool, selectors: u32, block: u32, declaration: u32, function: u32 }
+
+const NOWHERE: Around = Around { sheet: NIL, atrule: NIL, prelude: false, selectors: NIL, block: NIL, declaration: NIL, function: NIL }
+
+priv fn enter_node(c: Css, i: u32, at: Around) -> Around {
+    let a = at
+    match c.node(i).kind {
+        .StyleSheet => { a.sheet = i }
+        .Atrule => { a.atrule = i }
+        .AtrulePrelude => { a.prelude = true }
+        .SelectorList => { a.selectors = i }
+        .Block => { a.block = i }
+        .Declaration => { a.declaration = i }
+        .Function => { a.function = i }
+        .PseudoClass => { a.function = i }
+        .PseudoElement => { a.function = i }
+        _ => {}
+    }
+    a
+}
+
+priv fn is_empty(c: Css, i: u32) -> bool { i == NIL || c.node(i).first == NIL }
+
+/// A keyword's name in lower case without its vendor prefix.
+priv fn base_name(s: [u8], hack: u64, mut out: std.bytes.Bytes) -> u64 {
+    out.clear()
+    for b in s { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    if out.len() - hack >= 3 && out.byte(hack) == '-' && out.byte(hack + 1) != '-' {
+        for k in hack + 2..out.len() { if out.byte(k) == '-' { return k + 1 } }
+    }
+    hack
+}
+
+priv fn hack_len(s: [u8]) -> u64 {
+    if s.len() == 0 { return 0 }
+    let b = s[0]
+    if b == '/' { return if s.len() > 1 && s[1] == '/' { 2 } else { 1 } }
+    if b == '_' || b == '*' || b == '$' || b == '#' || b == '+' || b == '&' { 1 } else { 0 }
+}
+
+priv fn at_rule_is(mut m: CssMinifier, i: u32, name: [u8]) -> bool {
+    let k = base_name(m.c.name(i), 0, mut m.scratch)
+    std.bytes.eq(m.scratch.view_range(k, m.scratch.len()), name)
+}
+
+/// Does `i` hold text css-tree could not parse, but a browser might?
+priv fn is_opaque(c: Css, i: u32) -> bool { i != NIL && c.node(i).kind == .Raw && c.node(i).text.len > 0 }
+
+// ---- clean -------------------------------------------------------------------------------------
+
+priv fn clean(mut m: CssMinifier, i: u32, at: Around, listed: bool, d: Doc, usage: CssUsage) {
+    let inner = enter_node(m.c, i, at)
+    let n = m.c.node(i)
+    if n.a != NIL { clean(mut m, n.a, inner, false, d, usage) }
+    if n.b != NIL { clean(mut m, n.b, inner, false, d, usage) }
+    m.c.walk_from(i, n.first, false)
+    loop {
+        let k = m.c.step()
+        if k == NIL { break }
+        clean(mut m, k, inner, true, d, usage)
+    }
+    m.c.end_walk()
+    n = m.c.node(i)
+    match n.kind {
+        .Atrule => clean_at_rule(mut m, i, at)
+        .Comment => if listed { m.c.remove(i) }
+        .Raw => {
+            if !listed { return }
+            let parent = m.c.node(n.parent).kind
+            if parent == .Block && index_of(m.c.text(n.text), '{') < n.text.len.to_u64() { m.foreign = true }
+            if parent == .StyleSheet || parent == .Block { m.c.remove(i) }
+        }
+        .Declaration => {
+            let v = m.c.node(n.a)
+            if v.kind == .Value && v.first == NIL { m.c.remove(i) }
+            if starts_with(m.c.text(n.text), b"--") {
+                let t = js_trim_range(m.c.text(v.text))
+                if t.len > 0 { m.c.nodes[n.a.to_u64()].text = Span { off: v.text.off + t.off, len: t.len } }
+            }
+        }
+        .Rule => {
+            if is_empty(m.c, n.a) || is_empty(m.c, n.b) {
+                m.c.remove(i)
+                return
+            }
+            if at.atrule != NIL { if at_rule_is(mut m, at.atrule, b"keyframes") { return } }
+            if clean_unused(mut m, n.a, false, d, usage) { m.c.remove(i) }
+        }
+        .TypeSelector => {
+            if n.next == NIL || !std.bytes.eq(m.c.text(n.text), b"*") { return }
+            let next = m.c.node(n.next).kind
+            if next == .IdSelector || next == .ClassSelector || next == .AttributeSelector || next == .PseudoClass || next == .PseudoElement { m.c.remove(i) }
+        }
+        _ => {}
+    }
+}
+
+priv fn clean_at_rule(mut m: CssMinifier, i: u32, at: Around) {
+    let n = m.c.node(i)
+    if n.b != NIL {
+        if at.sheet != NIL { m.imports_ok = false }
+        if is_empty(m.c, n.b) {
+            m.c.remove(i)
+            return
+        }
+    }
+    let name = m.c.text(n.text)
+    if std.bytes.eq(name, b"charset") {
+        if is_empty(m.c, n.a) || n.prev != NIL { m.c.remove(i) }
+    } else if std.bytes.eq(name, b"import") {
+        if !m.imports_ok {
+            m.c.remove(i)
+            return
+        }
+        let p = n.prev
+        while p != NIL {
+            let q = m.c.node(p)
+            if q.kind != .Atrule || !(std.bytes.eq(m.c.text(q.text), b"import") || std.bytes.eq(m.c.text(q.text), b"charset")) {
+                m.imports_ok = false
+                m.c.remove(i)
+                return
+            }
+            p = q.prev
+        }
+    } else if at_rule_is(mut m, i, b"keyframes") || at_rule_is(mut m, i, b"media") || at_rule_is(mut m, i, b"supports") {
+        // csso drops a condition its grammar does not know, rules and all. Keep those.
+        if (is_empty(m.c, n.a) && !is_opaque(m.c, n.a)) || is_empty(m.c, n.b) { m.c.remove(i) }
+    }
+}
+
+priv fn is_unknown(d: Doc, set: Option<Map<u32, bool>>, s: [u8]) -> bool {
+    let .Some(have) = set else { return false }
+    let id = d.names.find(s)
+    id == NIL || !have.contains(id)
+}
+
+/// Removes the selectors that cannot match, and tells whether none is left.
+priv fn clean_unused(mut m: CssMinifier, list: u32, _nested: bool, d: Doc, usage: CssUsage) -> bool {
+    let s = m.c.node(list).first
+    while s != NIL {
+        let next = m.c.node(s).next
+        if selector_unused(mut m, s, false, d, usage) { m.c.remove(s) }
+        s = next
+    }
+    m.c.node(list).first == NIL
+}
+
+priv fn selector_unused(mut m: CssMinifier, i: u32, negated: bool, d: Doc, usage: CssUsage) -> bool {
+    let unused = false
+    let k = m.c.node(i).first
+    while k != NIL {
+        let n = m.c.node(k)
+        match n.kind {
+            .SelectorList => if !negated { if clean_unused(mut m, k, true, d, usage) { unused = true } }
+            .ClassSelector => if is_unknown(d, usage.classes, m.c.text(n.text)) { unused = true }
+            .IdSelector => if is_unknown(d, usage.ids, m.c.text(n.text)) { unused = true }
+            .TypeSelector => {
+                if !ends_with(m.c.text(n.text), b"*") {
+                    let _ = base_name(m.c.text(n.text), 0, mut m.scratch)
+                    if is_unknown(d, usage.tags, m.scratch) { unused = true }
+                }
+            }
+            .PseudoClass => {
+                if selector_unused(mut m, k, eq_ignore_case(m.c.text(n.text), b"not"), d, usage) { unused = true }
+            }
+            .PseudoElement => if selector_unused(mut m, k, false, d, usage) { unused = true }
+            .Selector => if selector_unused(mut m, k, negated, d, usage) { unused = true }
+            .Nth => if n.b != NIL { if clean_unused(mut m, n.b, true, d, usage) { unused = true } }
+            _ => {}
+        }
+        k = n.next
+    }
+    unused
+}
+
+// ---- shorten values ----------------------------------------------------------------------------
+
+/// Overwrites `i` with a leaf, keeping its place in the list.
+priv fn become_leaf(mut c: Css, i: u32, kind: CssKind, s: [u8]) {
+    let t = c.add_text(s)
+    c.nodes[i.to_u64()].kind = kind
+    c.nodes[i.to_u64()].parens = false
+    c.nodes[i.to_u64()].flag = 0
+    c.nodes[i.to_u64()].text = t
+    c.nodes[i.to_u64()].more = NO_SPAN
+    c.nodes[i.to_u64()].a = NIL
+    c.nodes[i.to_u64()].first = NIL
+    c.nodes[i.to_u64()].last = NIL
+}
+
+/// Drops the zeros and the plus sign a number does without; an exponent leaves it alone.
+priv fn pack_css_number(s: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let i: u64 = 0
+    let n = s.len()
+    if n > 0 && (s[0] == '+' || s[0] == '-') { i = 1 }
+    let whole = i
+    while i < n && is_digit(s[i]) { i += 1 }
+    let dot = i
+    if i < n && s[i] == '.' {
+        i += 1
+        while i < n && is_digit(s[i]) { i += 1 }
+    }
+    if i != n {
+        out.push_bytes(s)
+        return
+    }
+    if s[0] == '-' { out.push_byte('-') }
+    let a = whole
+    while a < dot && s[a] == '0' { a += 1 }
+    out.push_bytes(s[a..dot])
+    let e = n
+    while e > dot && s[e - 1] == '0' { e -= 1 }
+    if e > dot + 1 { out.push_bytes(s[dot..e]) }
+    if out.len() == 0 || (out.len() == 1 && out.byte(0) == '-') {
+        out.clear()
+        out.push_byte('0')
+    }
+}
+
+priv fn pack_node(mut m: CssMinifier, i: u32) -> bool {
+    pack_css_number(m.c.name(i), mut m.scratch)
+    if m.scratch.len() != m.c.node(i).text.len.to_u64() { m.c.nodes[i.to_u64()].text = m.c.add_text(m.scratch) }
+    m.scratch.len() == 1 && m.scratch.byte(0) == '0'
+}
+
+priv fn has_word(words: str, w: [u8]) -> bool {
+    let s: [u8] = words
+    let i: u64 = 0
+    loop {
+        i = std.bytes.find(s, i, s.len(), w)
+        if i + w.len() >= s.len() { return false }
+        if i > 0 && s[i - 1] == ' ' && s[i + w.len()] == ' ' { return true }
+        i += 1
+    }
+}
+
+/// Is the property of declaration `i` in the generated list `words`?
+priv fn property_in(mut m: CssMinifier, i: u32, words: str) -> bool {
+    let name = m.c.name(i)
+    let hack = hack_len(name)
+    let base = base_name(name, hack, mut m.scratch)
+    let full = m.scratch.view_range(hack, m.scratch.len())
+    if base == hack || has_word(CSS_PROPERTIES, full) { return has_word(words, full) }
+    has_word(words, m.scratch.view_range(base, m.scratch.len()))
+}
+
+/// Would css-tree's lexer give up on the value, for a `var()` or an escaped hack in it?
+priv fn defeats_lexer(c: Css, i: u32) -> bool {
+    let k = c.node(i).first
+    while k != NIL {
+        let n = c.node(k)
+        if n.kind == .Function && (eq_ignore_case(c.text(n.text), b"var") || defeats_lexer(c, k)) { return true }
+        if n.kind == .Identifier && n.text.len > 0 && c.text(n.text)[0] == '\\' { return true }
+        k = n.next
+    }
+    false
+}
+
+/// Is the value of a margin, padding or border width valid once `zero` in it is a plain 0? Values of
+/// other properties are taken to be.
+priv fn fits_box(c: Css, declaration: u32, zero: u32) -> bool {
+    let p = c.name(declaration)
+    let margin = starts_with(p, b"margin")
+    let border = starts_with(p, b"border") && ends_with(p, b"width")
+    if !margin && !border && !starts_with(p, b"padding") { return true }
+    let k = c.node(c.node(declaration).a).first
+    let n: u64 = 0
+    while k != NIL {
+        let x = c.node(k)
+        let good = match x.kind {
+            .Percentage => k == zero || !border
+            .Dimension => true
+            .Function => true
+            .Number => is_zero(c.text(x.text))
+            .Identifier => (margin && eq_ignore_case(c.text(x.text), b"auto")) || (border && (eq_ignore_case(c.text(x.text), b"thin") || eq_ignore_case(c.text(x.text), b"medium") || eq_ignore_case(c.text(x.text), b"thick")))
+            _ => false
+        }
+        if !good { return false }
+        n += 1
+        k = x.next
+    }
+    n <= 4
+}
+
+priv fn is_zero(s: [u8]) -> bool {
+    for b in s { if b >= '1' && b <= '9' { return false } }
+    true
+}
+
+priv fn is_length_unit(u: [u8]) -> bool {
+    has_word(" px mm cm in pt pc em ex ch rem vh vw vmin vmax vm ", u)
+}
+
+priv fn ends_with_ignore_case(s: [u8], lower: [u8]) -> bool { s.len() >= lower.len() && eq_ignore_case(s[s.len() - lower.len()..], lower) }
+
+/// May a colour stand where `at` is, in the value of a declaration?
+priv fn takes_color(mut m: CssMinifier, at: Around) -> bool {
+    let dec = m.c.node(at.declaration)
+    if !property_in(mut m, at.declaration, CSS_COLOR_PROPERTIES) || defeats_lexer(m.c, dec.a) { return false }
+    if at.function != NIL {
+        let f = m.c.name(at.function)
+        if !(ends_with_ignore_case(f, b"gradient") || eq_ignore_case(f, b"drop-shadow") || eq_ignore_case(f, b"from") || eq_ignore_case(f, b"to") || eq_ignore_case(f, b"color-stop")) { return false }
+    }
+    // A property of one colour takes nothing beside it.
+    let name = m.c.text(dec.text)
+    let single = ends_with_ignore_case(name, b"color") && !ends_with_ignore_case(name, b"border-color") && !ends_with_ignore_case(name, b"scrollbar-color") && !ends_with_ignore_case(name, b"line-color") && !ends_with_ignore_case(name, b"block-color")
+    !(single && m.c.node(dec.a).first != m.c.node(dec.a).last)
+}
+
+priv fn shorten(mut m: CssMinifier, i: u32, at: Around) {
+    let inner = enter_node(m.c, i, at)
+    let n = m.c.node(i)
+    if n.a != NIL { shorten(mut m, n.a, inner) }
+    if n.b != NIL { shorten(mut m, n.b, inner) }
+    m.c.walk_from(i, n.first, false)
+    loop {
+        let k = m.c.step()
+        if k == NIL { break }
+        shorten(mut m, k, inner)
+    }
+    m.c.end_walk()
+    match n.kind {
+        .Atrule => if n.b != NIL { if at_rule_is(mut m, i, b"keyframes") { shorten_keyframes(mut m.c, n.b) } }
+        .AttributeSelector => {
+            if n.a != NIL && m.c.node(n.a).kind == .String && can_unquote(m.c.name(n.a)) { m.c.nodes[n.a.to_u64()].kind = .Identifier }
+        }
+        .Value => if at.declaration != NIL { shorten_value(mut m, i, at.declaration) }
+        .Dimension => {
+            if !pack_node(mut m, i) || at.declaration == NIL || at.prelude { return }
+            let _ = base_name(m.c.text(n.more), 0, mut m.scratch)
+            if !is_length_unit(m.scratch) { return }
+            let p = m.c.name(at.declaration)
+            if std.bytes.eq(p, b"flex") || std.bytes.eq(p, b"-ms-flex") { return }
+            if at.function != NIL && is_math(m.c.name(at.function)) { return }
+            become_leaf(mut m.c, i, .Number, b"0")
+        }
+        .Percentage => {
+            if !pack_node(mut m, i) || at.declaration == NIL { return }
+            let p = m.c.name(at.declaration)
+            if has_word(" width min-width max-width height min-height max-height flex -ms-flex ", p) { return }
+            if !property_in(mut m, at.declaration, CSS_LENGTH_PROPERTIES) || defeats_lexer(m.c, m.c.node(at.declaration).a) || !fits_box(m.c, at.declaration, i) { return }
+            if at.function != NIL {
+                let f = m.c.name(at.function)
+                if !(ends_with_ignore_case(f, b"gradient") || starts_with(f, b"translate") || eq_ignore_case(f, b"drop-shadow")) { return }
+            }
+            become_leaf(mut m.c, i, .Number, b"0")
+        }
+        .Number => { let _ = pack_node(mut m, i) }
+        .Url => {
+            if index_of(m.c.text(n.text), '\\') == n.text.len.to_u64() { return }
+            let t = std.bytes.Bytes.new()
+            for b in m.c.text(n.text) { t.push_byte(if b == '\\' { '/' } else { b }) }
+            m.c.nodes[i.to_u64()].text = m.c.add_text(t)
+        }
+        .Hash => shorten_hex(mut m, i)
+        .Identifier => if at.declaration != NIL { shorten_ident(mut m, i, at) }
+        .Function => shorten_color(mut m, i, at)
+        _ => {}
+    }
+}
+
+priv fn is_math(f: [u8]) -> bool { std.bytes.eq(f, b"calc") || std.bytes.eq(f, b"min") || std.bytes.eq(f, b"max") || std.bytes.eq(f, b"clamp") }
+
+priv fn can_unquote(s: [u8]) -> bool {
+    if s.len() == 0 || (s.len() == 1 && s[0] == '-') { return false }
+    if is_digit(s[0]) || (s[0] == '-' && (is_digit(s[1]) || s[1] == '-')) { return false }
+    for i in 0..s.len() {
+        let b = s[i]
+        if b >= 0x80 {
+            if b == 0xc2 && i + 1 < s.len() && s[i + 1] < 0xa0 { return false }
+        } else if !(is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn shorten_keyframes(mut c: Css, block: u32) {
+    let r = c.node(block).first
+    while r != NIL {
+        let n = c.node(r)
+        r = n.next
+        if n.kind != .Rule || c.node(n.a).kind != .SelectorList { continue }
+        let s = c.node(n.a).first
+        while s != NIL {
+            let k = c.node(s).first
+            while k != NIL {
+                let next = c.node(k).next
+                if c.node(k).kind == .Percentage && std.bytes.eq(c.name(k), b"100") {
+                    become_leaf(mut c, k, .TypeSelector, b"to")
+                } else if c.node(k).kind == .TypeSelector && std.bytes.eq(c.name(k), b"from") {
+                    become_leaf(mut c, k, .Percentage, b"0")
+                }
+                k = next
+            }
+            s = c.node(s).next
+        }
+    }
+}
+
+priv fn shorten_value(mut m: CssMinifier, v: u32, declaration: u32) {
+    let name = m.c.name(declaration)
+    let base = base_name(name, hack_len(name), mut m.scratch)
+    let p = m.scratch.view_range(base, m.scratch.len())
+    if std.bytes.eq(p, b"font") {
+        let i = m.c.node(v).last
+        while i != NIL {
+            let prev = m.c.node(i).prev
+            if m.c.node(i).kind == .Identifier {
+                if std.bytes.eq(m.c.name(i), b"bold") {
+                    become_leaf(mut m.c, i, .Number, b"700")
+                } else if std.bytes.eq(m.c.name(i), b"normal") {
+                    if prev != NIL && m.c.node(prev).kind == .Operator && std.bytes.eq(m.c.name(prev), b"/") {
+                        let before = m.c.node(prev).prev
+                        m.c.remove(prev)
+                        prev = before
+                    }
+                    m.c.remove(i)
+                }
+            }
+            i = prev
+        }
+        if m.c.node(v).first == NIL {
+            let t = m.c.add_text(b"normal")
+            let k = m.c.add(.Identifier, t)
+            m.c.append(v, k)
+        }
+    } else if std.bytes.eq(p, b"font-weight") {
+        let i = m.c.node(v).first
+        if i != NIL && m.c.node(i).kind == .Identifier {
+            if std.bytes.eq(m.c.name(i), b"normal") { become_leaf(mut m.c, i, .Number, b"400") } else if std.bytes.eq(m.c.name(i), b"bold") { become_leaf(mut m.c, i, .Number, b"700") }
+        }
+    } else if std.bytes.eq(p, b"background") {
+        shorten_background(mut m.c, v)
+    } else if std.bytes.eq(p, b"border") || std.bytes.eq(p, b"outline") {
+        let i = m.c.node(v).first
+        while i != NIL {
+            let next = m.c.node(i).next
+            if m.c.node(i).kind == .Identifier && eq_ignore_case(m.c.name(i), b"none") {
+                if m.c.node(v).first == m.c.node(v).last { become_leaf(mut m.c, i, .Number, b"0") } else { m.c.remove(i) }
+            }
+            i = next
+        }
+    }
+}
+
+priv fn shorten_background(mut c: Css, v: u32) {
+    let kept: u64 = 0
+    let i = c.node(v).first
+    loop {
+        let comma = i != NIL && c.node(i).kind == .Operator && std.bytes.eq(c.name(i), b",")
+        if i == NIL || comma {
+            if kept == 0 {
+                for _ in 0u64..2 {
+                    let t = c.add_text(b"0")
+                    let z = c.add(.Number, t)
+                    c.insert(v, z, i)
+                }
+            }
+            if i == NIL { return }
+            kept = 0
+            i = c.node(i).next
+            continue
+        }
+        let next = c.node(i).next
+        let s = c.name(i)
+        if c.node(i).kind == .Identifier && (std.bytes.eq(s, b"transparent") || std.bytes.eq(s, b"none") || std.bytes.eq(s, b"repeat") || std.bytes.eq(s, b"scroll")) {
+            c.remove(i)
+        } else {
+            kept += 1
+        }
+        i = next
+    }
+}
+
+priv fn shorten_hex(mut m: CssMinifier, i: u32) {
+    let _ = base_name(m.c.name(i), 0, mut m.scratch)
+    let h = std.bytes.Bytes.new()
+    if m.scratch.len() == 6 && m.scratch.byte(0) == m.scratch.byte(1) && m.scratch.byte(2) == m.scratch.byte(3) && m.scratch.byte(4) == m.scratch.byte(5) {
+        h.push_byte(m.scratch.byte(0))
+        h.push_byte(m.scratch.byte(2))
+        h.push_byte(m.scratch.byte(4))
+    } else {
+        h.push_bytes(m.scratch)
+    }
+    if find_pair(CSS_HEX_NAME_TEXT, CSS_HEX_NAME_OFFS, h) is .Some(r) {
+        become_leaf(mut m.c, i, .Identifier, CSS_HEX_NAME_TEXT[r.0..r.1])
+    } else {
+        become_leaf(mut m.c, i, .Hash, h)
+    }
+}
+
+priv fn shorten_ident(mut m: CssMinifier, i: u32, at: Around) {
+    let n = m.c.node(i)
+    if n.text.len < 3 || n.text.len > 20 { return }
+    let word = std.bytes.Bytes.new()
+    let _ = base_name(m.c.text(n.text), 0, mut word)
+    let .Some(r) = find_pair(CSS_NAME_HEX_TEXT, CSS_NAME_HEX_OFFS, word) else { return }
+    if !takes_color(mut m, at) { return }
+    if r.1 - r.0 + 1 <= word.len() {
+        become_leaf(mut m.c, i, .Hash, CSS_NAME_HEX_TEXT[r.0..r.1])
+    } else {
+        if std.bytes.eq(word, b"grey") { become_leaf(mut m.c, i, .Identifier, b"gray") } else { become_leaf(mut m.c, i, .Identifier, word) }
+    }
+}
+
+/// Reads the numbers of a colour function: channels up to 255 for rgb, fractions for hsl.
+priv fn color_args(c: Css, f: u32, count: u64, rgb: bool) -> Option<[f64; 4]> {
+    let v: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    let percent: [bool; 4] = [false, false, false, false]
+    let k: u64 = 0
+    let had = false
+    let i = c.node(f).first
+    while i != NIL {
+        let n = c.node(i)
+        if n.kind == .Number || n.kind == .Percentage {
+            if had || k >= 4 { return .None }
+            had = true
+            v[k] = js_number(c.text(n.text))
+            percent[k] = n.kind == .Percentage
+            k += 1
+        } else if n.kind == .Operator && n.flag == 0 {
+            let b = c.text(n.text)[0]
+            if b == ',' {
+                if !had { return .None }
+                had = false
+            } else if had || b != '+' {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        i = n.next
+    }
+    if k != count || (count == 4 && percent[3]) { return .None }
+    if rgb {
+        if percent[0] != percent[1] || percent[0] != percent[2] { return .None }
+    } else if percent[0] || !percent[1] || !percent[2] {
+        return .None
+    }
+    for j in 0..k {
+        let x = if v[j] > 0.0 { v[j] } else { 0.0 }
+        if j == 3 {
+            v[j] = if x > 1.0 { 1.0 } else { x }
+        } else if !rgb && j == 0 {
+            v[j] = (x % 360.0) / 360.0
+        } else if percent[j] {
+            x = (if x > 100.0 { 100.0 } else { x }) / 100.0
+            v[j] = if rgb { js_round(255.0 * x) } else { x }
+        } else {
+            v[j] = js_round(if x > 255.0 { 255.0 } else { x })
+        }
+    }
+    .Some(v)
+}
+
+priv fn hue_channel(p: f64, q: f64, h: f64) -> f64 {
+    let t = if h < 0.0 { h + 1.0 } else if h > 1.0 { h - 1.0 } else { h }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 1.0 / 2.0 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+
+priv fn hsl_channels(v: [f64; 4]) -> [f64; 4] {
+    let l = v[2]
+    let s = v[1]
+    if s == 0.0 {
+        let g = js_round(l * 255.0)
+        return [g, g, g, v[3]]
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+    let p = 2.0 * l - q;
+    [
+        js_round(hue_channel(p, q, v[0] + 1.0 / 3.0) * 255.0)
+        js_round(hue_channel(p, q, v[0]) * 255.0)
+        js_round(hue_channel(p, q, v[0] - 1.0 / 3.0) * 255.0)
+        v[3]
+    ]
+}
+
+priv fn shorten_color(mut m: CssMinifier, i: u32, at: Around) {
+    let name = m.c.name(i)
+    let alpha = std.bytes.eq(name, b"rgba") || std.bytes.eq(name, b"hsla")
+    let hsl = std.bytes.eq(name, b"hsl") || std.bytes.eq(name, b"hsla")
+    if !alpha && !hsl && !std.bytes.eq(name, b"rgb") { return }
+    let .Some(args) = color_args(m.c, i, if alpha { 4 } else { 3 }, !hsl) else { return }
+    let v = if hsl { hsl_channels(args) } else { args }
+    if alpha {
+        if hsl { m.c.nodes[i.to_u64()].text = m.c.add_text(b"rgba") }
+        if v[3] == 0.0 {
+            // A stop of a gradient keeps its colour, which blends with the next one.
+            let blends = at.function != NIL && (ends_with_ignore_case(m.c.name(at.function), b"gradient") || eq_ignore_case(m.c.name(at.function), b"to") || eq_ignore_case(m.c.name(at.function), b"from") || eq_ignore_case(m.c.name(at.function), b"color-stop"))
+            if !blends || (v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0) {
+                become_leaf(mut m.c, i, .Identifier, b"transparent")
+                return
+            }
+        }
+        if v[3] != 1.0 {
+            let j: u64 = 0
+            let k = m.c.node(i).first
+            while k != NIL {
+                let n = m.c.node(k)
+                if n.kind == .Operator {
+                    if m.c.text(n.text)[0] != ',' { m.c.remove(k) }
+                } else {
+                    let t = std.bytes.Bytes.new()
+                    push_num(mut t, v[j], false)
+                    pack_css_number(t, mut m.scratch)
+                    become_leaf(mut m.c, k, .Number, m.scratch)
+                    j += 1
+                }
+                k = n.next
+            }
+            return
+        }
+    }
+    let hex = std.bytes.Bytes.new()
+    for j in 0u64..3 { hex.push_hex(v[j].to_u64(), 2, .Lower) }
+    become_leaf(mut m.c, i, .Hash, hex)
+    shorten_hex(mut m, i)
+}
+
+// ---- marks for restructuring -------------------------------------------------------------------
+
+/// The length csso counts, in UTF-16 units.
+priv fn js_len(s: [u8]) -> u32 {
+    let n: u32 = 0
+    for b in s { if b < 0x80 || b >= 0xc0 { n += if b >= 0xf0 { 2u32 } else { 1u32 } } }
+    n
+}
+
+/// Notes the spelling of `i` and its length.
+priv fn identify(mut m: CssMinifier, i: u32) {
+    write_css(m.c, mut m.o, i)
+    m.c.nodes[i.to_u64()].id = m.ids.intern(m.o.text)
+    m.c.nodes[i.to_u64()].length = js_len(m.o.text)
+    m.c.nodes[i.to_u64()].mark = NIL
+}
+
+pub fn css_specificity(c: Css, s: u32) -> [u32; 3] {
+    let v: [u32; 3] = [0, 0, 0]
+    let i = c.node(s).first
+    while i != NIL {
+        let n = c.node(i)
+        match n.kind {
+            .IdSelector => { v[0] += 1 }
+            .ClassSelector => { v[1] += 1 }
+            .AttributeSelector => { v[1] += 1 }
+            .PseudoElement => { v[2] += 1 }
+            .TypeSelector => if !ends_with(c.text(n.text), b"*") { v[2] += 1 }
+            .PseudoClass => {
+                let p = c.text(n.text)
+                if eq_ignore_case(p, b"not") || eq_ignore_case(p, b"has") || eq_ignore_case(p, b"is") || eq_ignore_case(p, b"matches") || eq_ignore_case(p, b"-webkit-any") || eq_ignore_case(p, b"-moz-any") {
+                    let w = highest_specificity(c, n.first)
+                    for k in 0u64..3 { v[k] += w[k] }
+                } else if eq_ignore_case(p, b"nth-child") || eq_ignore_case(p, b"nth-last-child") {
+                    v[1] += 1
+                    if n.first != NIL && c.node(n.first).kind == .Nth && c.node(n.first).b != NIL {
+                        let w = highest_specificity(c, c.node(n.first).b)
+                        for k in 0u64..3 { v[k] += w[k] }
+                    }
+                } else if eq_ignore_case(p, b"before") || eq_ignore_case(p, b"after") || eq_ignore_case(p, b"first-line") || eq_ignore_case(p, b"first-letter") {
+                    v[2] += 1
+                } else if !eq_ignore_case(p, b"where") {
+                    v[1] += 1
+                }
+            }
+            _ => {}
+        }
+        i = n.next
+    }
+    v
+}
+
+priv fn highest_specificity(c: Css, list: u32) -> [u32; 3] {
+    let best: [u32; 3] = [0, 0, 0]
+    if list == NIL { return best }
+    let s = c.node(list).first
+    while s != NIL {
+        let v = css_specificity(c, s)
+        if compare_spec(v, best) == .Greater { best = v }
+        s = c.node(s).next
+    }
+    best
+}
+
+/// Notes a rule's selectors: their spelling, the mark that tells which may override each other, and
+/// the pseudo-classes a browser may not know.
+priv fn mark_selectors(mut m: CssMinifier, rule: u32) {
+    let odd: Vec<u32> = []
+    let list = m.c.node(rule).a
+    let s = m.c.node(list).first
+    while s != NIL {
+        identify(mut m, s)
+        let tag = NIL
+        let i = m.c.node(s).first
+        while i != NIL {
+            let n = m.c.node(i)
+            let t = std.bytes.Bytes.new()
+            match n.kind {
+                .PseudoClass => {
+                    let p = m.c.text(n.text)
+                    if !(eq_ignore_case(p, b"link") || eq_ignore_case(p, b"visited") || eq_ignore_case(p, b"hover") || eq_ignore_case(p, b"active") || is_old_pseudo(p)) {
+                        t.push_byte(':')
+                        t.push_bytes(p)
+                    }
+                }
+                .PseudoElement => {
+                    let p = m.c.text(n.text)
+                    if !is_old_pseudo(p) {
+                        t.push_str("::")
+                        t.push_bytes(p)
+                    }
+                }
+                .AttributeSelector => {
+                    if n.b != NIL {
+                        t.push_byte('[')
+                        t.push_bytes(m.c.name(n.b))
+                        t.push_byte(']')
+                    }
+                }
+                .TypeSelector => { tag = i }
+                .Combinator => { tag = NIL }
+                _ => {}
+            }
+            if t.len() > 0 {
+                let _ = base_name(t, 0, mut m.scratch)
+                let id = m.ids.intern(m.scratch)
+                if !odd.contains(id) { odd.push(id) }
+            }
+            i = n.next
+        }
+        let v = css_specificity(m.c, s)
+        let mark = std.bytes.Bytes.new()
+        for k in 0u64..3 {
+            if k > 0 { mark.push_byte(',') }
+            mark.push_u64(v[k].to_u64())
+        }
+        if tag != NIL {
+            let _ = base_name(m.c.name(tag), 0, mut m.scratch)
+            if !(m.scratch.len() == 1 && m.scratch.byte(0) == '*') {
+                mark.push_byte(',')
+                mark.push_bytes(m.scratch)
+            }
+        }
+        m.c.nodes[s.to_u64()].mark = m.ids.intern(mark)
+        s = m.c.node(s).next
+    }
+    m.c.nodes[rule.to_u64()].mark = NIL
+    if odd.len() == 0 { return }
+    let all = std.bytes.Bytes.new()
+    odd.sort_by { a, b => compare_bytes(m.ids.text_of(a), m.ids.text_of(b)) }
+    for id in odd {
+        all.push_bytes(m.ids.text_of(id))
+        all.push_byte(',')
+    }
+    m.c.nodes[rule.to_u64()].mark = m.ids.intern(all)
+}
+
+priv fn is_old_pseudo(p: [u8]) -> bool { eq_ignore_case(p, b"first-letter") || eq_ignore_case(p, b"first-line") || eq_ignore_case(p, b"after") || eq_ignore_case(p, b"before") }
+
+priv fn prepare_rules(mut m: CssMinifier, list: u32) {
+    let i = m.c.node(list).first
+    while i != NIL {
+        let n = m.c.node(i)
+        if n.kind == .Rule {
+            let k = m.c.node(n.b).first
+            while k != NIL {
+                if m.c.node(k).kind != .Declaration { m.foreign = true } else { identify(mut m, k) }
+                k = m.c.node(k).next
+            }
+            mark_selectors(mut m, i)
+        } else if n.kind == .Atrule {
+            if n.a != NIL { identify(mut m, n.a) }
+            if n.b != NIL {
+                prepare_rules(mut m, n.b)
+                if at_rule_is(mut m, i, b"keyframes") {
+                    m.c.nodes[n.b.to_u64()].flag = 1
+                    let r = m.c.node(n.b).first
+                    while r != NIL {
+                        if m.c.node(r).kind == .Rule {
+                            let s = m.c.node(m.c.node(r).a).first
+                            while s != NIL {
+                                m.c.nodes[s.to_u64()].mark = m.c.node(s).id
+                                s = m.c.node(s).next
+                            }
+                        }
+                        r = m.c.node(r).next
+                    }
+                }
+            }
+        }
+        i = n.next
+    }
+}
+
+// ---- comparisons -------------------------------------------------------------------------------
+
+/// Do the lists of `a` and `b` hold the same spellings in the same order?
+priv fn same_ids(c: Css, a: u32, b: u32) -> bool {
+    let x = c.node(a).first
+    let y = c.node(b).first
+    while x != NIL && y != NIL && c.node(x).id == c.node(y).id {
+        x = c.node(x).next
+        y = c.node(y).next
+    }
+    x == NIL && y == NIL
+}
+
+/// Might a selector of `a` and one of `b` match the same element with equal weight?
+priv fn are_similar(c: Css, a: u32, b: u32) -> bool {
+    let x = c.node(a).first
+    while x != NIL {
+        let y = c.node(b).first
+        while y != NIL {
+            if c.node(x).mark == c.node(y).mark { return true }
+            y = c.node(y).next
+        }
+        x = c.node(x).next
+    }
+    false
+}
+
+/// Is it unsafe to move a rule with these selectors past `i`?
+priv fn blocks_move(c: Css, selectors: u32, i: u32) -> bool {
+    let n = c.node(i)
+    match n.kind {
+        .Rule => are_similar(c, n.a, selectors)
+        .Atrule => {
+            if n.b == NIL { return true }
+            let k = c.node(n.b).first
+            while k != NIL {
+                if blocks_move(c, selectors, k) { return true }
+                k = c.node(k).next
+            }
+            false
+        }
+        .Declaration => false
+        _ => true
+    }
+}
+
+/// Adds copies of the selectors of `from` to `to`, in order of their spelling.
+priv fn add_selectors(mut m: CssMinifier, to: u32, from: u32) {
+    let s = m.c.node(from).first
+    while s != NIL {
+        let id = m.c.node(s).id
+        let k = m.c.node(to).first
+        let have = false
+        while k != NIL {
+            let other = m.c.node(k).id
+            if other == id {
+                have = true
+                break
+            }
+            if compare_bytes(m.ids.text_of(other), m.ids.text_of(id)) == .Greater { break }
+            k = m.c.node(k).next
+        }
+        if !have {
+            let t = m.c.twin(s)
+            m.c.insert(to, t, k)
+        }
+        s = m.c.node(s).next
+    }
+}
+
+/// Makes `list` hold exactly `kids`.
+priv fn relink(mut c: Css, list: u32, kids: [u32]) {
+    loop {
+        let i = c.node(list).first
+        if i == NIL { break }
+        c.remove(i)
+    }
+    for i in kids {
+        c.remove(i)
+        c.append(list, i)
+    }
+}
+
+// ---- restructuring -----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum RulePass { Join, Split, Shorthand, Overrides, Merge, Extract }
+
+/// What the passes over whole sheets remember between rules.
+struct Restructure {
+    /// Shorthands under way, by group and property.
+    shorts: Map<u64, u32>
+    sides: Vec<Shorthand>
+    /// What to do with each declaration a shorthand took: its node, the shorthand, and whether it
+    /// becomes the shorthand.
+    changes: Vec<(u32, u32, bool)>
+    /// The selector that last fed a shorthand, by list.
+    last: Map<u32, u32>
+    /// The declaration last seen for each group and fingerprint.
+    seen: Map<u64, u32>
+    prints: Map<u32, u32>
+}
+
+/// Visits every rule under `list`, inner lists after the at-rule that holds them.
+priv fn each_rule(mut m: CssMinifier, mut r: Restructure, list: u32, pass: RulePass) {
+    let back = pass == .Split || pass == .Shorthand || pass == .Overrides || pass == .Extract
+    let from = if back { m.c.node(list).last } else { m.c.node(list).first }
+    m.c.walk_from(list, from, back)
+    loop {
+        let i = if back { m.c.step_back() } else { m.c.step() }
+        if i == NIL { break }
+        let n = m.c.node(i)
+        if n.kind == .Rule {
+            match pass {
+                .Join => join_rule(mut m, i)
+                .Split => split_rule(mut m, i)
+                .Shorthand => collect_shorthands(mut m, mut r, i)
+                .Overrides => drop_overridden(mut m, mut r, i)
+                .Merge => merge_rule(mut m, i)
+                .Extract => extract_rule(mut m, i)
+            }
+        } else if n.kind == .Atrule && n.b != NIL {
+            each_rule(mut m, mut r, n.b, pass)
+        }
+    }
+    m.c.end_walk()
+}
+
+/// Moves `@keyframes` first, the last of each name only, and joins `@media` rules on request.
+priv fn gather_at_rules(mut m: CssMinifier, root: u32, force: bool) {
+    let keys: Vec<(u32, bool)> = []
+    let found: Vec<Vec<u32>> = []
+    let top = NIL
+    let media_first = false
+    let i = m.c.node(root).first
+    while i != NIL {
+        let n = m.c.node(i)
+        let next = n.next
+        let frames = n.kind == .Atrule && at_rule_is(mut m, i, b"keyframes")
+        let media = n.kind == .Atrule && !frames && force && at_rule_is(mut m, i, b"media")
+        if frames || media {
+            if keys.len() == 0 { media_first = media }
+            let key = std.bytes.Bytes.new()
+            let _ = base_name(m.c.text(n.text), 0, mut key)
+            key.push_byte('/')
+            if n.a != NIL { key.push_bytes(m.ids.text_of(m.c.node(n.a).id)) }
+            let id = m.ids.intern(key)
+            let at = keys.len()
+            for k in 0..keys.len() { if keys[k].0 == id { at = k } }
+            if at < keys.len() && frames {
+                keys[at] = (NIL, frames)
+                at = keys.len()
+            }
+            if at == keys.len() {
+                keys.push((id, frames))
+                found.push([])
+            }
+            found[at].push(i)
+            m.c.remove(i)
+        } else if top == NIL && !(n.kind == .Atrule && (at_rule_is(mut m, i, b"charset") || at_rule_is(mut m, i, b"import"))) {
+            top = i
+        }
+        i = next
+    }
+    for round in 0u64..2 {
+        let frames = (round == 0) != media_first
+        for k in 0..keys.len() {
+            if keys[k].1 != frames || keys[k].0 == NIL { continue }
+            for j in 0..found[k].len() {
+                let v = found[k][j]
+                m.c.insert(root, v, if frames { top } else { NIL })
+            }
+        }
+    }
+}
+
+/// Joins neighbouring `@media` rules with one query.
+priv fn join_media(mut m: CssMinifier, list: u32) {
+    let i = m.c.node(list).last
+    while i != NIL {
+        let n = m.c.node(i)
+        if n.kind == .Atrule && n.b != NIL {
+            let p = n.prev
+            if p != NIL && m.c.node(p).kind == .Atrule && m.c.node(p).b != NIL && std.bytes.eq(m.c.name(i), b"media") && std.bytes.eq(m.c.name(p), b"media") {
+                let q = m.c.node(p)
+                if q.a != NIL && n.a != NIL && m.c.node(q.a).id == m.c.node(n.a).id {
+                    m.c.take_all(q.b, n.b, NIL)
+                    m.c.remove(i)
+                }
+            }
+            join_media(mut m, n.b)
+        }
+        i = n.prev
+    }
+}
+
+/// Joins a rule with an earlier one that has its selectors or its declarations.
+priv fn join_rule(mut m: CssMinifier, i: u32) {
+    let n = m.c.node(i)
+    m.c.walk_from(n.parent, n.prev, true)
+    loop {
+        let p = m.c.step_back()
+        if p == NIL { break }
+        let q = m.c.node(p)
+        if q.kind != .Rule {
+            if blocks_move(m.c, n.a, p) { break }
+            continue
+        }
+        if n.mark == q.mark {
+            if same_ids(m.c, q.a, n.a) {
+                m.c.take_all(q.b, n.b, NIL)
+                m.c.remove(i)
+                break
+            }
+            if same_ids(m.c, n.b, q.b) {
+                add_selectors(mut m, q.a, n.a)
+                m.c.remove(i)
+                break
+            }
+        }
+        if are_similar(m.c, n.a, q.a) { break }
+    }
+    m.c.end_walk()
+}
+
+priv fn new_rule(mut m: CssMinifier, mark: u32) -> u32 {
+    let none = Span { off: 0, len: 0 }
+    let a = m.c.add(.SelectorList, none)
+    let b = m.c.add(.Block, none)
+    let r = m.c.add(.Rule, none)
+    m.c.nodes[r.to_u64()].a = a
+    m.c.nodes[r.to_u64()].b = b
+    m.c.nodes[r.to_u64()].mark = mark
+    r
+}
+
+/// Gives each selector of a list a rule of its own.
+priv fn split_rule(mut m: CssMinifier, i: u32) {
+    let n = m.c.node(i)
+    while m.c.node(n.a).first != m.c.node(n.a).last {
+        let r = new_rule(mut m, n.mark)
+        let s = m.c.node(n.a).first
+        m.c.remove(s)
+        m.c.append(m.c.node(r).a, s)
+        let k = m.c.node(n.b).first
+        while k != NIL {
+            let t = m.c.twin(k)
+            m.c.append(m.c.node(r).b, t)
+            k = m.c.node(k).next
+        }
+        m.c.insert(n.parent, r, i)
+    }
+}
+
+/// A number for the rules of one list with this selector.
+priv fn group_of(mut m: CssMinifier, i: u32) -> u64 {
+    let n = m.c.node(i)
+    m.scratch.clear()
+    m.scratch.push_u64(n.parent.to_u64())
+    m.scratch.push_byte('|')
+    m.scratch.push_u64(n.mark.to_u64())
+    m.scratch.push_byte('|')
+    m.scratch.push_u64(m.c.node(m.c.node(n.a).first).id.to_u64())
+    m.ids.intern(m.scratch).to_u64()
+}
+
+@derive(Copy)
+struct Side { node: u32, special: u32, flag: u8 }
+
+@derive(Copy)
+struct Shorthand { key: u32, hack: u32, sides: [Side; 4] }
+
+const NO_SIDE: Side = Side { node: NIL, special: NIL, flag: 0 }
+
+const SHORTHANDS: [str; 5] = ["margin", "padding", "border-color", "border-width", "border-style"]
+
+priv fn side_named(s: [u8]) -> u64 {
+    if std.bytes.eq(s, b"top") { 0 } else if std.bytes.eq(s, b"right") { 1 } else if std.bytes.eq(s, b"bottom") { 2 } else if std.bytes.eq(s, b"left") { 3 } else { 5 }
+}
+
+/// The four-sided shorthand a property belongs to, and its side, 4 for the shorthand itself.
+priv fn four_sided(p: [u8]) -> Option<(u32, u64)> {
+    if starts_with(p, b"border-") {
+        let t = p[7..]
+        let k = index_of(t, '-')
+        let last = if k < t.len() { t[k + 1..] } else { t }
+        let key: u32 = if std.bytes.eq(last, b"color") { 2 } else if std.bytes.eq(last, b"width") { 3 } else if std.bytes.eq(last, b"style") { 4 } else { return .None }
+        if k == t.len() { return .Some((key, 4)) }
+        let side = side_named(t[..k])
+        return if side < 4 { .Some((key, side)) } else { .None }
+    }
+    let margin = starts_with(p, b"margin")
+    if !margin && !starts_with(p, b"padding") { return .None }
+    let key: u32 = if margin { 0 } else { 1 }
+    let t = p[(if margin { 6u64 } else { 7u64 })..]
+    if t.len() == 0 { return .Some((key, 4)) }
+    if t[0] != '-' { return .None }
+    let side = side_named(t[1..])
+    if side < 4 { .Some((key, side)) } else { .None }
+}
+
+/// The values of a declaration, one per side at most, and the browser hack after them. `None` when
+/// they cannot be mixed with others.
+priv fn side_values(mut m: CssMinifier, declaration: u32, most: u64) -> Option<(Vec<Side>, u32)> {
+    let d = m.c.node(declaration)
+    let out: Vec<Side> = []
+    let hack = m.ids.intern(b"")
+    if m.c.node(d.a).kind != .Value { return .None }
+    let i = m.c.node(d.a).first
+    while i != NIL {
+        let n = m.c.node(i)
+        i = n.next
+        let special = NIL
+        let t = m.c.text(n.text)
+        match n.kind {
+            .Identifier => {
+                if std.bytes.eq(t, b"\\0") || std.bytes.eq(t, b"\\9") {
+                    hack = m.ids.intern(t)
+                    continue
+                }
+                if has_word(" inherit initial unset revert ", t) { special = m.ids.intern(t) }
+            }
+            .Dimension => if is_new_unit(m.c.text(n.more)) { special = m.ids.intern(m.c.text(n.more)) }
+            .Hash => {}
+            .Number => {}
+            .Percentage => {}
+            .Function => {
+                if std.bytes.eq(t, b"var") { return .None }
+                special = m.ids.intern(t)
+            }
+            _ => return .None
+        }
+        // The node before `i` in the list is the one just read.
+        let node = if i == NIL { m.c.node(d.a).last } else { m.c.node(i).prev }
+        out.push(Side { node, special, flag: d.flag })
+    }
+    if out.len() > most || out.len() == 0 { return .None };
+    .Some((out, hack))
+}
+
+/// Units csso keeps apart, for the browsers that lack them.
+priv fn is_new_unit(u: [u8]) -> bool { has_word(" rem vw vh vmin vmax vm ", u) }
+
+/// Feeds a declaration to a shorthand, or tells that it does not fit.
+priv fn feed_shorthand(mut m: CssMinifier, mut h: Shorthand, declaration: u32, side: u64) -> bool {
+    let .Some((v, hack)) = side_values(mut m, declaration, if side < 4 { 1 } else { 4 }) else { return false }
+    if h.hack != NIL && h.hack != hack { return false }
+    h.hack = hack
+    let n = v.len()
+    let right: u64 = if n > 1 { 1 } else { 0 }
+    let bottom: u64 = if n > 2 { 2 } else { 0 }
+    let s: [Side; 4] = [v[0], v[right], v[bottom], v[if n > 3 { 3u64 } else { right }]]
+    for k in 0u64..4 { for j in 0u64..4 { if h.sides[k].node != NIL && h.sides[k].special != s[j].special { return false } } }
+    for k in 0u64..4 {
+        if side < 4 && k != side { continue }
+        if h.sides[k].node == NIL || (s[k].flag != 0 && h.sides[k].flag == 0) { h.sides[k] = s[k] }
+    }
+    true
+}
+
+priv fn collect_shorthands(mut m: CssMinifier, mut r: Restructure, rule: u32) {
+    let n = m.c.node(rule)
+    let group = group_of(mut m, rule)
+    let selector = m.c.node(m.c.node(n.a).first).id
+    let last = r.last.lookup(n.parent) ?? NIL
+    let i = m.c.node(n.b).last
+    while i != NIL {
+        let d = i
+        i = m.c.node(d).prev
+        let .Some((key, side)) = four_sided(m.c.name(d)) else { continue }
+        let slot = group * 8 + key.to_u64()
+        let at = NIL
+        if last == NIL || selector == last { at = r.shorts.lookup(slot) ?? NIL }
+        let fresh = true
+        if at != NIL {
+            let h = r.sides[at.to_u64()]
+            fresh = !feed_shorthand(mut m, mut h, d, side)
+            r.sides[at.to_u64()] = h
+        }
+        if fresh {
+            let h = Shorthand { key, hack: NIL, sides: [NO_SIDE, NO_SIDE, NO_SIDE, NO_SIDE] }
+            if !feed_shorthand(mut m, mut h, d, side) {
+                last = NIL
+                continue
+            }
+            at = r.sides.len().to_u32()
+            r.sides.push(h)
+        }
+        r.shorts.insert(slot, at)
+        r.changes.push((d, at, fresh))
+        last = selector
+    }
+    r.last.insert(n.parent, last)
+}
+
+/// Replaces the declarations that made up whole shorthands.
+priv fn write_shorthands(mut m: CssMinifier, r: Restructure) {
+    for ch in r.changes {
+        let h = r.sides[ch.1.to_u64()]
+        let plain: u64 = 0
+        let strong: u64 = 0
+        for k in 0u64..4 { if h.sides[k].node != NIL { if h.sides[k].flag == 0 { plain += 1 } else if h.sides[k].flag == 1 { strong += 1 } } }
+        if plain != 4 && strong != 4 { continue }
+        if !ch.2 {
+            m.c.remove(ch.0)
+            continue
+        }
+        let ids: [u32; 4] = [0, 0, 0, 0]
+        for k in 0u64..4 {
+            write_css(m.c, mut m.o, h.sides[k].node)
+            ids[k] = m.ids.intern(m.o.text)
+        }
+        let count: u64 = if ids[3] != ids[1] { 4 } else if ids[2] != ids[0] { 3 } else if ids[1] != ids[0] { 2 } else { 1 }
+        let v = m.c.add(.Value, Span { off: 0, len: 0 })
+        for k in 0..count {
+            let t = m.c.twin(h.sides[k].node)
+            m.c.append(v, t)
+        }
+        if h.hack != NIL && m.ids.text_of(h.hack).len() > 0 {
+            let t = m.c.add_text(m.ids.text_of(h.hack))
+            let k = m.c.add(.Identifier, t)
+            m.c.append(v, k)
+        }
+        let name = m.c.add_text(SHORTHANDS[h.key.to_u64()])
+        let i = ch.0.to_u64()
+        m.c.nodes[i].text = name
+        m.c.nodes[i].a = v
+        m.c.nodes[i].flag = if strong == 4 { 1 } else { 0 }
+        identify(mut m, ch.0)
+    }
+}
+
+/// What in a value keeps it apart from others of its property: units, functions and keywords some
+/// browsers lack.
+struct Peculiar { words: Vec<u32>, hack: u8, vendor: u32, raw: bool }
+
+priv fn may_mix(property: [u8], word: [u8]) -> bool {
+    if std.bytes.eq(property, b"cursor") {
+        return has_word(" auto crosshair default move text wait help n-resize e-resize s-resize w-resize ne-resize nw-resize se-resize sw-resize pointer progress not-allowed no-drop vertical-text all-scroll col-resize row-resize ", word)
+    }
+    if std.bytes.eq(property, b"overflow") { return has_word(" hidden visible scroll auto ", word) }
+    if std.bytes.eq(property, b"position") { return has_word(" static relative absolute fixed ", word) }
+    if std.bytes.eq(property, b"display") {
+        let w = std.bytes.Bytes.new()
+        let _ = base_name(word, 0, mut w)
+        let has = std.bytes.find(w, 0, w.len(), b"table") < w.len() || std.bytes.find(w, 0, w.len(), b"ruby") < w.len() || std.bytes.find(w, 0, w.len(), b"flex") < w.len() || std.bytes.find(w, 0, w.len(), b"grid") < w.len()
+        return !(has || std.bytes.find(w, 0, w.len(), b"contents") < w.len() || std.bytes.find(w, 0, w.len(), b"run-in") < w.len() || ends_with(w, b"-box"))
+    }
+    if std.bytes.eq(property, b"text-align") {
+        return !(eq_ignore_case(word, b"start") || eq_ignore_case(word, b"end") || eq_ignore_case(word, b"match-parent") || eq_ignore_case(word, b"justify-all"))
+    }
+    true
+}
+
+priv fn find_hack(s: [u8]) -> u8 {
+    for i in 1..s.len() { if s[i - 1] == '\\' && (s[i] == '0' || s[i] == '9') { return s[i] } }
+    0
+}
+
+priv fn note_vendor(mut m: CssMinifier, mut p: Peculiar, s: [u8]) {
+    if p.vendor != NIL { return }
+    let k = base_name(s, 0, mut m.scratch)
+    if k > 0 { p.vendor = m.ids.intern(m.scratch.view_range(0, k)) }
+}
+
+priv fn note_peculiar(mut m: CssMinifier, mut p: Peculiar, list: u32, property: [u8]) {
+    let i = m.c.node(list).first
+    while i != NIL {
+        let n = m.c.node(i)
+        match n.kind {
+            .Value => note_peculiar(mut m, mut p, i, property)
+            .Brackets => note_peculiar(mut m, mut p, i, property)
+            .Parentheses => note_peculiar(mut m, mut p, i, property)
+            .Raw => { p.raw = true }
+            .Identifier => {
+                let t = std.bytes.Bytes.new()
+                t.push_bytes(m.c.text(n.text))
+                note_vendor(mut m, mut p, t)
+                let h = find_hack(t)
+                if h != 0 { p.hack = h }
+                if !may_mix(property, t) { p.words.push(m.ids.intern(t)) }
+            }
+            .Function => {
+                let t = std.bytes.Bytes.new()
+                t.push_bytes(m.c.text(n.text))
+                note_vendor(mut m, mut p, t)
+                if std.bytes.eq(t, b"rect") {
+                    let comma = false
+                    let k = n.first
+                    while k != NIL {
+                        if m.c.node(k).kind == .Operator && std.bytes.eq(m.c.name(k), b",") { comma = true }
+                        k = m.c.node(k).next
+                    }
+                    if !comma { t.push_str("-backward") }
+                }
+                t.push_str("()")
+                p.words.push(m.ids.intern(t))
+                note_peculiar(mut m, mut p, i, property)
+            }
+            .Dimension => {
+                let u = m.c.text(n.more)
+                let h = find_hack(u)
+                if h != 0 { p.hack = h }
+                if is_new_unit(u) { p.words.push(m.ids.intern(u)) }
+            }
+            _ => {}
+        }
+        i = n.next
+    }
+}
+
+/// The part of a declaration's fingerprint its value gives.
+priv fn value_print(mut m: CssMinifier, mut r: Restructure, d: u32) -> u32 {
+    let n = m.c.node(d)
+    if r.prints.lookup(n.id) is .Some(p) { return p }
+    let t = std.bytes.Bytes.new()
+    t.push_byte('!')
+    if m.c.node(n.a).kind == .Raw {
+        t.push_bytes(m.c.name(n.a))
+    } else {
+        let p = Peculiar { words: [], hack: 0, vendor: NIL, raw: false }
+        let name = m.c.name(d)
+        let k = base_name(name, hack_len(name), mut m.scratch)
+        let property = std.bytes.Bytes.new()
+        property.push_bytes(m.scratch.view_range(k, m.scratch.len()))
+        note_peculiar(mut m, mut p, n.a, property)
+        if p.raw {
+            m.unique += 1
+            t.push_u64(m.unique.to_u64())
+        } else {
+            let last = NIL
+            p.words.sort_by { a, b => compare_bytes(m.ids.text_of(a), m.ids.text_of(b)) }
+            for w in p.words {
+                if w == last { continue }
+                if last != NIL { t.push_byte(',') }
+                t.push_bytes(m.ids.text_of(w))
+                last = w
+            }
+            t.push_byte('|')
+            if p.hack != 0 {
+                t.push_byte('\\')
+                t.push_byte(p.hack)
+            }
+            if p.vendor != NIL { t.push_bytes(m.ids.text_of(p.vendor)) }
+        }
+    }
+    let id = m.ids.intern(t)
+    r.prints.insert(n.id, id)
+    id
+}
+
+/// Two declarations with one fingerprint set the same thing, as far as every browser goes.
+priv fn fingerprint(mut m: CssMinifier, mut r: Restructure, property: [u8], d: u32) -> u32 {
+    let t = std.bytes.Bytes.new()
+    t.push_bytes(property)
+    let k = base_name(property, hack_len(property), mut m.scratch)
+    if std.bytes.eq(m.scratch.view_range(k, m.scratch.len()), b"background") {
+        t.push_byte(':')
+        write_css(m.c, mut m.o, m.c.node(d).a)
+        t.push_bytes(m.o.text)
+    } else {
+        let v = value_print(mut m, mut r, d)
+        t.push_bytes(m.ids.text_of(v))
+    }
+    m.ids.intern(t)
+}
+
+/// The shorthands that also set a property, nearest first.
+priv fn covering(p: [u8]) -> str {
+    if starts_with(p, b"border-") {
+        let t = p[7..]
+        if side_named(t) < 4 || std.bytes.eq(t, b"width") || std.bytes.eq(t, b"style") || std.bytes.eq(t, b"color") { return "border" }
+        if std.bytes.eq(t, b"top-width") { return "border-top border-width border" }
+        if std.bytes.eq(t, b"right-width") { return "border-right border-width border" }
+        if std.bytes.eq(t, b"bottom-width") { return "border-bottom border-width border" }
+        if std.bytes.eq(t, b"left-width") { return "border-left border-width border" }
+        if std.bytes.eq(t, b"top-style") { return "border-top border-style border" }
+        if std.bytes.eq(t, b"right-style") { return "border-right border-style border" }
+        if std.bytes.eq(t, b"bottom-style") { return "border-bottom border-style border" }
+        if std.bytes.eq(t, b"left-style") { return "border-left border-style border" }
+        if std.bytes.eq(t, b"top-color") { return "border-top border-color border" }
+        if std.bytes.eq(t, b"right-color") { return "border-right border-color border" }
+        if std.bytes.eq(t, b"bottom-color") { return "border-bottom border-color border" }
+        if std.bytes.eq(t, b"left-color") { return "border-left border-color border" }
+        return ""
+    }
+    if starts_with(p, b"margin-") { return if side_named(p[7..]) < 4 { "margin" } else { "" } }
+    if starts_with(p, b"padding-") { return if side_named(p[8..]) < 4 { "padding" } else { "" } }
+    if std.bytes.eq(p, b"font-style") || std.bytes.eq(p, b"font-variant") || std.bytes.eq(p, b"font-weight") || std.bytes.eq(p, b"font-size") || std.bytes.eq(p, b"font-family") { return "font" }
+    if std.bytes.eq(p, b"list-style-type") || std.bytes.eq(p, b"list-style-position") || std.bytes.eq(p, b"list-style-image") { return "list-style" }
+    ""
+}
+
+/// Does a later shorthand set what declaration `d` sets?
+priv fn is_needless(mut m: CssMinifier, mut r: Restructure, group: u64, d: u32) -> bool {
+    let name = m.c.name(d)
+    let k = base_name(name, hack_len(name), mut m.scratch)
+    let entries = covering(m.scratch.view_range(k, m.scratch.len()))
+    if entries.len() == 0 { return false }
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes(m.scratch.view_range(0, k))
+    let e: [u8] = entries
+    let a: u64 = 0
+    while a < e.len() {
+        let b = a + index_of(e[a..], ' ')
+        let property = std.bytes.Bytes.new()
+        property.push_bytes(prefix)
+        property.push_bytes(e[a..b])
+        let f = fingerprint(mut m, mut r, property, d)
+        if r.seen.lookup(group << 32 | f.to_u64()) is .Some(p) {
+            if m.c.node(d).flag == 0 || m.c.node(p).flag != 0 { return true }
+        }
+        a = b + 1
+    }
+    false
+}
+
+/// Removes the declarations of a rule that a later one overrides.
+priv fn drop_overridden(mut m: CssMinifier, mut r: Restructure, rule: u32) {
+    let group = group_of(mut m, rule)
+    let block = m.c.node(rule).b
+    let i = m.c.node(block).last
+    while i != NIL {
+        let d = i
+        i = m.c.node(d).prev
+        let name = std.bytes.Bytes.new()
+        name.push_bytes(m.c.name(d))
+        let f = fingerprint(mut m, mut r, name, d)
+        let key = group << 32 | f.to_u64()
+        let have = r.seen.lookup(key) ?? NIL
+        if have != NIL && !std.bytes.eq(name, b"src") {
+            if m.c.node(d).flag != 0 && m.c.node(have).flag == 0 {
+                r.seen.insert(key, d)
+                m.c.remove(have)
+            } else {
+                m.c.remove(d)
+            }
+        } else if is_needless(mut m, mut r, group, d) {
+            m.c.remove(d)
+        } else {
+            m.c.nodes[d.to_u64()].mark = f
+            r.seen.insert(key, d)
+        }
+    }
+    if m.c.node(block).first == NIL { m.c.remove(rule) }
+}
+
+/// Joins a rule, which has one selector now, with later ones like it.
+priv fn merge_rule(mut m: CssMinifier, i: u32) {
+    let n = m.c.node(i)
+    let mark = m.c.node(m.c.node(n.a).first).mark
+    let skipped: Vec<u32> = []
+    m.c.walk_from(n.parent, n.next, false)
+    loop {
+        let x = m.c.step()
+        if x == NIL { break }
+        let q = m.c.node(x)
+        if q.kind != .Rule {
+            if blocks_move(m.c, n.a, x) { break }
+            continue
+        }
+        if n.mark != q.mark { break }
+        let s = m.c.node(q.a).first
+        let its = m.c.node(s).mark
+        if skipped.contains(its) { break }
+        let first = m.c.node(n.a).first
+        if first == m.c.node(n.a).last && m.c.node(first).id == m.c.node(s).id {
+            m.c.take_all(n.b, q.b, NIL)
+            m.c.remove(x)
+            continue
+        }
+        if same_ids(m.c, n.b, q.b) {
+            let id = m.c.node(s).id
+            let k = first
+            while k != NIL && compare_bytes(m.ids.text_of(id), m.ids.text_of(m.c.node(k).id)) != .Less { k = m.c.node(k).next }
+            m.c.remove(s)
+            m.c.insert(n.a, s, k)
+            m.c.remove(x)
+            continue
+        }
+        if its == mark { break }
+        skipped.push(its)
+    }
+    m.c.end_walk()
+}
+
+/// How the declarations of two rules overlap.
+struct Overlap { same: Vec<u32>, first: Vec<u32>, second: Vec<u32>, second_all: Vec<u32> }
+
+priv fn compare_blocks(c: Css, a: u32, b: u32) -> Overlap {
+    let v = Overlap { same: [], first: [], second: [], second_all: [] }
+    let ids: Vec<(u32, bool)> = []
+    let y = c.node(b).first
+    while y != NIL {
+        let id = c.node(y).id
+        let have = false
+        for t in ids { if t.0 == id { have = true } }
+        if !have { ids.push((id, true)) }
+        y = c.node(y).next
+    }
+    let prints: Vec<(u32, bool)> = []
+    let x = c.node(a).first
+    while x != NIL {
+        let n = c.node(x)
+        if n.mark != NIL {
+            let at = prints.len()
+            for k in 0..prints.len() { if prints[k].0 == n.mark { at = k } }
+            if at == prints.len() { prints.push((n.mark, n.flag != 0)) } else { prints[at].1 = n.flag != 0 }
+        }
+        let found = false
+        for k in 0..ids.len() {
+            if ids[k].0 == n.id && ids[k].1 {
+                ids[k].1 = false
+                found = true
+            }
+        }
+        if found { v.same.push(x) } else { v.first.push(x) }
+        x = n.next
+    }
+    y = c.node(b).first
+    while y != NIL {
+        let n = c.node(y)
+        for t in ids {
+            if t.0 != n.id || !t.1 { continue }
+            let covered = false
+            for p in prints { if p.0 == n.mark && (p.1 || n.flag == 0) { covered = true } }
+            if !covered { v.second.push(y) }
+            v.second_all.push(y)
+        }
+        y = n.next
+    }
+    v
+}
+
+priv fn selectors_length(c: Css, list: u32) -> i64 {
+    let n: i64 = -1
+    let i = c.node(list).first
+    while i != NIL {
+        n += c.node(i).length.to_i64() + 1
+        i = c.node(i).next
+    }
+    n
+}
+
+priv fn declarations_length(c: Css, v: Vec<u32>) -> i64 {
+    let n: i64 = v.len().to_i64() - 1
+    for i in v { n += c.node(i).length.to_i64() }
+    n
+}
+
+priv fn note_marks(c: Css, list: u32, mut out: Vec<u32>) {
+    let i = c.node(list).first
+    while i != NIL {
+        let n = c.node(i)
+        if n.kind == .Selector {
+            if !out.contains(n.mark) { out.push(n.mark) }
+        } else if n.kind == .Rule {
+            note_marks(c, n.a, mut out)
+        } else if n.kind == .Atrule && n.b != NIL {
+            note_marks(c, n.b, mut out)
+        }
+        i = n.next
+    }
+}
+
+/// Shares declarations between a rule and an earlier one where that is shorter.
+priv fn extract_rule(mut m: CssMinifier, i: u32) {
+    let n = m.c.node(i)
+    let avoid = m.c.node(n.parent).kind == .Block && m.c.node(n.parent).flag != 0
+    let blocked: Vec<u32> = []
+    let up = true
+    let down = true
+    m.c.walk_from(n.parent, n.prev, true)
+    loop {
+        let p = m.c.step_back()
+        if p == NIL { break }
+        let q = m.c.node(p)
+        if q.kind != .Rule {
+            if blocks_move(m.c, n.a, p) { break }
+            if q.kind == .Atrule && q.b != NIL { note_marks(m.c, q.b, mut blocked) }
+            continue
+        }
+        if n.mark != q.mark { break }
+        down = true
+        let s = m.c.node(q.a).first
+        while s != NIL {
+            if blocked.contains(m.c.node(s).mark) { down = false }
+            s = m.c.node(s).next
+        }
+        if !down && !up { break }
+        if up && same_ids(m.c, q.a, n.a) {
+            m.c.take_all(q.b, n.b, NIL)
+            m.c.remove(i)
+            break
+        }
+        let v = compare_blocks(m.c, n.b, q.b)
+        if v.same.len() > 0 {
+            if v.first.len() == 0 && v.second.len() == 0 {
+                if down {
+                    add_selectors(mut m, n.a, q.a)
+                    m.c.remove(p)
+                }
+                break
+            }
+            if !avoid {
+                let shared = declarations_length(m.c, v.same)
+                if v.second.len() == 0 {
+                    if up && selectors_length(m.c, n.a) < shared {
+                        add_selectors(mut m, q.a, n.a)
+                        relink(mut m.c, n.b, v.first)
+                    }
+                } else if v.first.len() == 0 {
+                    if down && selectors_length(m.c, q.a) < shared {
+                        add_selectors(mut m, n.a, q.a)
+                        relink(mut m.c, q.b, v.second)
+                    }
+                } else {
+                    let r = new_rule(mut m, n.mark)
+                    let list = m.c.node(r).a
+                    let block = m.c.node(r).b
+                    let k = m.c.node(q.a).first
+                    while k != NIL {
+                        let t = m.c.twin(k)
+                        m.c.append(list, t)
+                        k = m.c.node(k).next
+                    }
+                    add_selectors(mut m, list, n.a)
+                    if shared >= selectors_length(m.c, list) + 2 {
+                        relink(mut m.c, block, v.same)
+                        relink(mut m.c, n.b, v.first)
+                        relink(mut m.c, q.b, v.second_all)
+                        m.c.insert(n.parent, r, if up { p } else { i })
+                        break
+                    }
+                }
+            }
+        }
+        if up && are_similar(m.c, q.a, n.a) { up = false }
+        note_marks(m.c, q.a, mut blocked)
+    }
+    m.c.end_walk()
+}
+
+priv fn restructure(mut m: CssMinifier, root: u32, o: MinifyOptions) {
+    let r = Restructure { shorts: Map.new(), sides: [], changes: [], last: Map.new(), seen: Map.new(), prints: Map.new() }
+    gather_at_rules(mut m, root, o.force_media_merge)
+    join_media(mut m, root)
+    each_rule(mut m, mut r, root, .Join)
+    each_rule(mut m, mut r, root, .Split)
+    each_rule(mut m, mut r, root, .Shorthand)
+    write_shorthands(mut m, r)
+    each_rule(mut m, mut r, root, .Overrides)
+    each_rule(mut m, mut r, root, .Merge)
+    each_rule(mut m, mut r, root, .Extract)
+}
+
+// ---- entry points ------------------------------------------------------------------------------
+
+priv fn compress_chunk(mut m: CssMinifier, chunk: u32, o: MinifyOptions, d: Doc, usage: CssUsage) {
+    clean(mut m, chunk, NOWHERE, false, d, usage)
+    if m.foreign { return }
+    shorten(mut m, chunk, NOWHERE)
+    if !o.restructure { return }
+    prepare_rules(mut m, chunk)
+    if m.foreign { return }
+    restructure(mut m, chunk, o)
+}
+
+/// Minifies the rules in the list of `input` into a new sheet, chunk by chunk between the comments
+/// that stay.
+priv fn compress(mut m: CssMinifier, input: u32, o: MinifyOptions, d: Doc, usage: CssUsage) -> u32 {
+    let none = Span { off: 0, len: 0 }
+    let out = m.c.add(.StyleSheet, none)
+    let keep = o.comments != .None
+    let imports = true
+    loop {
+        let chunk = m.c.add(.StyleSheet, none)
+        let comment = NIL
+        let solid = false
+        loop {
+            let i = m.c.node(input).first
+            if i == NIL { break }
+            if m.c.node(i).kind == .Comment {
+                if !keep || m.c.node(i).text.len == 0 || m.c.name(i)[0] != '!' {
+                    m.c.remove(i)
+                    continue
+                }
+                if solid || comment != NIL { break }
+                m.c.remove(i)
+                comment = i
+                continue
+            }
+            solid = true
+            m.c.remove(i)
+            m.c.append(chunk, i)
+        }
+        m.imports_ok = imports
+        compress_chunk(mut m, chunk, o, d, usage)
+        if comment != NIL {
+            let line = m.c.add_text(b"\n")
+            if m.c.node(out).first != NIL {
+                let r = m.c.add(.Raw, line)
+                m.c.append(out, r)
+            }
+            m.c.append(out, comment)
+            if m.c.node(chunk).first != NIL {
+                let r = m.c.add(.Raw, line)
+                m.c.append(out, r)
+            }
+        }
+        let last = m.c.node(chunk).last
+        if last != NIL {
+            let q = m.c.node(last)
+            if q.kind != .Atrule || !(std.bytes.eq(m.c.text(q.text), b"import") || std.bytes.eq(m.c.text(q.text), b"charset")) { imports = false }
+        }
+        if o.comments != .All { keep = false }
+        m.c.take_all(out, chunk, NIL)
+        if m.c.node(input).first == NIL { return out }
+    }
+}
+
+priv fn restart(mut m: CssMinifier) {
+    m.c.reset()
+    m.ids.reset()
+    m.foreign = false
+    m.imports_ok = true
+    m.unique = 0
+}
+
+/// Minifies a style sheet into `m.o.text`; `false` leaves it as it was, for syntax csso would lose.
+pub fn minify_sheet(mut m: CssMinifier, css: [u8], o: MinifyOptions, d: Doc, usage: CssUsage) -> bool {
+    restart(mut m)
+    let sheet = m.c.parse_sheet(css)
+    let out = compress(mut m, sheet, o, d, usage)
+    if m.foreign { return false }
+    write_css(m.c, mut m.o, out)
+    true
+}
+
+/// Minifies the text of a `style` attribute into `m.o.text`; `false` leaves it as it was.
+pub fn minify_style(mut m: CssMinifier, css: [u8], o: MinifyOptions, d: Doc) -> bool {
+    restart(mut m)
+    let list = m.c.parse_style(css)
+    let none = Span { off: 0, len: 0 }
+    let input = m.c.add(.StyleSheet, none)
+    let rule = new_rule(mut m, NIL)
+    let s = m.c.add(.Selector, none)
+    let x = m.c.add_text(b"x")
+    let t = m.c.add(.TypeSelector, x)
+    m.c.append(s, t)
+    m.c.append(m.c.node(rule).a, s)
+    m.c.nodes[rule.to_u64()].b = list
+    m.c.append(input, rule)
+    let _ = compress(mut m, input, o, d, CssUsage { tags: .None, ids: .None, classes: .None })
+    if m.foreign { return false }
+    write_css(m.c, mut m.o, list)
+    true
+}

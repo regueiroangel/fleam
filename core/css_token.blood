@@ -1,0 +1,422 @@
+/// CSS tokens, split exactly as css-tree splits them.
+namespace fleam
+
+pub const T_EOF: u32 = 0
+pub const T_IDENT: u32 = 1
+pub const T_FUNCTION: u32 = 2
+pub const T_AT_KEYWORD: u32 = 3
+pub const T_HASH: u32 = 4
+pub const T_STRING: u32 = 5
+pub const T_BAD_STRING: u32 = 6
+pub const T_URL: u32 = 7
+pub const T_BAD_URL: u32 = 8
+pub const T_DELIM: u32 = 9
+pub const T_NUMBER: u32 = 10
+pub const T_PERCENTAGE: u32 = 11
+pub const T_DIMENSION: u32 = 12
+pub const T_SPACE: u32 = 13
+pub const T_CDO: u32 = 14
+pub const T_CDC: u32 = 15
+pub const T_COLON: u32 = 16
+pub const T_SEMICOLON: u32 = 17
+pub const T_COMMA: u32 = 18
+pub const T_L_SQUARE: u32 = 19
+pub const T_R_SQUARE: u32 = 20
+pub const T_L_PAREN: u32 = 21
+pub const T_R_PAREN: u32 = 22
+pub const T_L_CURLY: u32 = 23
+pub const T_R_CURLY: u32 = 24
+pub const T_COMMENT: u32 = 25
+
+/// A token's type, and the offset where it ends; it starts where the one before ends.
+@derive(Copy)
+pub struct Token { pub kind: u32, pub end: u32 }
+
+@inline
+priv fn at(s: [u8], i: u64, end: u64) -> u8 { if i < end { s[i] } else { 0 } }
+
+@inline
+pub fn css_newline(c: u8) -> bool { c == '\n' || c == '\r' || c == 12 }
+
+@inline
+pub fn css_space(c: u8) -> bool { c == ' ' || c == '\t' || css_newline(c) }
+
+@inline
+pub fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+
+@inline
+priv fn css_name_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80 }
+
+@inline
+priv fn name_byte(c: u8) -> bool { css_name_start(c) || is_digit(c) || c == '-' }
+
+@inline
+pub fn valid_escape(a: u8, b: u8) -> bool { a == '\\' && !css_newline(b) && b != 0 }
+
+priv fn ident_start(a: u8, b: u8, c: u8) -> bool {
+    if a == '-' { return css_name_start(b) || b == '-' || valid_escape(b, c) }
+    css_name_start(a) || (a == '\\' && valid_escape(a, b))
+}
+
+priv fn number_start(a: u8, b: u8, c: u8) -> bool {
+    if a == '+' || a == '-' { return is_digit(b) || (b == '.' && is_digit(c)) }
+    is_digit(a) || (a == '.' && is_digit(b))
+}
+
+/// The offset past the escape whose backslash is at `i`.
+pub fn skip_escape(s: [u8], i: u64, end: u64) -> u64 {
+    let k = i + 2
+    if is_hex(at(s, i + 1, end)) {
+        let most = if end < k + 5 { end } else { k + 5 }
+        while k < most && is_hex(s[k]) { k += 1 }
+        let c = at(s, k, end)
+        if css_space(c) { k += if c == '\r' && at(s, k + 1, end) == '\n' { 2u64 } else { 1u64 } }
+    }
+    if k > end { end } else { k }
+}
+
+priv fn skip_name(s: [u8], i: u64, end: u64) -> u64 {
+    let k = i
+    while k < end {
+        if name_byte(s[k]) {
+            k += 1
+        } else if valid_escape(s[k], at(s, k + 1, end)) {
+            k = skip_escape(s, k, end)
+        } else {
+            break
+        }
+    }
+    k
+}
+
+priv fn skip_digits(s: [u8], i: u64, end: u64) -> u64 {
+    let k = i
+    while k < end && is_digit(s[k]) { k += 1 }
+    k
+}
+
+priv fn skip_css_space(s: [u8], i: u64, end: u64) -> u64 {
+    let k = i
+    while k < end && css_space(s[k]) { k += 1 }
+    k
+}
+
+/// The offset past the number at `i`, without its unit.
+pub fn skip_css_number(s: [u8], i: u64, end: u64) -> u64 {
+    let k = i
+    if at(s, k, end) == '+' || at(s, k, end) == '-' { k += 1 }
+    k = skip_digits(s, k, end)
+    if at(s, k, end) == '.' && is_digit(at(s, k + 1, end)) { k = skip_digits(s, k + 2, end) }
+    if at(s, k, end) == 'e' || at(s, k, end) == 'E' {
+        let c = at(s, k + 1, end)
+        let sign: u64 = if c == '+' || c == '-' { 1 } else { 0 }
+        if is_digit(at(s, k + 1 + sign, end)) { k = skip_digits(s, k + 2 + sign, end) }
+    }
+    k
+}
+
+priv fn skip_bad_url(s: [u8], i: u64, end: u64) -> u64 {
+    let k = i
+    while k < end {
+        if s[k] == ')' { return k + 1 }
+        if valid_escape(s[k], at(s, k + 1, end)) { k = skip_escape(s, k, end) }
+        k += 1
+    }
+    end
+}
+
+priv fn read_url(s: [u8], i: u64, end: u64) -> (u32, u64) {
+    let k = skip_css_space(s, i, end)
+    while k < end {
+        let c = s[k]
+        if c == ')' { return (T_URL, k + 1) }
+        if css_space(c) {
+            k = skip_css_space(s, k, end)
+            if k >= end { return (T_URL, end) }
+            if s[k] == ')' { return (T_URL, k + 1) }
+            return (T_BAD_URL, skip_bad_url(s, k, end))
+        }
+        if c == '"' || c == '\'' || c == '(' || c < 32 || c == 127 { return (T_BAD_URL, skip_bad_url(s, k, end)) }
+        if c == '\\' {
+            if !valid_escape(c, at(s, k + 1, end)) { return (T_BAD_URL, skip_bad_url(s, k, end)) }
+            k = skip_escape(s, k, end)
+        } else {
+            k += 1
+        }
+    };
+    (T_URL, k)
+}
+
+priv fn read_ident_like(s: [u8], i: u64, end: u64) -> (u32, u64) {
+    let k = skip_name(s, i, end)
+    if at(s, k, end) != '(' { return (T_IDENT, k) }
+    if k - i == 3 && eq_ignore_case(s[i..k], b"url") {
+        let v = skip_css_space(s, k + 1, end)
+        let c = at(s, v, end)
+        if c != '"' && c != '\'' { return read_url(s, v, end) }
+    };
+    (T_FUNCTION, k + 1)
+}
+
+priv fn read_string(s: [u8], i: u64, end: u64) -> (u32, u64) {
+    let quote = s[i]
+    let k = i + 1
+    while k < end {
+        let c = s[k]
+        if c == quote { return (T_STRING, k + 1) }
+        if css_newline(c) { return (T_BAD_STRING, k + (if c == '\r' && at(s, k + 1, end) == '\n' { 2u64 } else { 1u64 })) }
+        if c == '\\' && k + 1 < end {
+            let n = s[k + 1]
+            if css_newline(n) {
+                k += if n == '\r' && at(s, k + 2, end) == '\n' { 3u64 } else { 2u64 }
+            } else if n != 0 {
+                k = skip_escape(s, k, end)
+            } else {
+                k += 1
+            }
+        } else {
+            k += 1
+        }
+    };
+    (T_STRING, end)
+}
+
+priv fn read_numeric(s: [u8], i: u64, end: u64) -> (u32, u64) {
+    let k = skip_css_number(s, i, end)
+    if ident_start(at(s, k, end), at(s, k + 1, end), at(s, k + 2, end)) { return (T_DIMENSION, skip_name(s, k, end)) }
+    if at(s, k, end) == '%' { (T_PERCENTAGE, k + 1) } else { (T_NUMBER, k) }
+}
+
+/// The type of the token at `i`, and where it ends.
+priv fn read_token(s: [u8], i: u64, end: u64) -> (u32, u64) {
+    let c = s[i]
+    let c1 = at(s, i + 1, end)
+    let c2 = at(s, i + 2, end)
+    if css_name_start(c) { return read_ident_like(s, i, end) }
+    if is_digit(c) { return read_numeric(s, i, end) }
+    if css_space(c) { return (T_SPACE, skip_css_space(s, i + 1, end)) }
+    match c {
+        '"' => read_string(s, i, end)
+        '\'' => read_string(s, i, end)
+        '#' => if name_byte(c1) || valid_escape(c1, c2) { (T_HASH, skip_name(s, i + 1, end)) } else { (T_DELIM, i + 1) }
+        '(' => (T_L_PAREN, i + 1)
+        ')' => (T_R_PAREN, i + 1)
+        ',' => (T_COMMA, i + 1)
+        ':' => (T_COLON, i + 1)
+        ';' => (T_SEMICOLON, i + 1)
+        '[' => (T_L_SQUARE, i + 1)
+        ']' => (T_R_SQUARE, i + 1)
+        '{' => (T_L_CURLY, i + 1)
+        '}' => (T_R_CURLY, i + 1)
+        '+' => if number_start(c, c1, c2) { read_numeric(s, i, end) } else { (T_DELIM, i + 1) }
+        '.' => if number_start(c, c1, c2) { read_numeric(s, i, end) } else { (T_DELIM, i + 1) }
+        '-' => {
+            if number_start(c, c1, c2) {
+                read_numeric(s, i, end)
+            } else if c1 == '-' && c2 == '>' {
+                (T_CDC, i + 3)
+            } else if ident_start(c, c1, c2) {
+                read_ident_like(s, i, end)
+            } else {
+                (T_DELIM, i + 1)
+            }
+        }
+        '/' => {
+            if c1 != '*' { return (T_DELIM, i + 1) }
+            let e = std.bytes.find(s, i + 2, end, b"*/");
+            (T_COMMENT, if e + 2 > end { end } else { e + 2 })
+        }
+        '<' => if c1 == '!' && c2 == '-' && at(s, i + 3, end) == '-' { (T_CDO, i + 4) } else { (T_DELIM, i + 1) }
+        '@' => if ident_start(c1, c2, at(s, i + 3, end)) { (T_AT_KEYWORD, skip_name(s, i + 1, end)) } else { (T_DELIM, i + 1) }
+        '\\' => if valid_escape(c, c1) { read_ident_like(s, i, end) } else { (T_DELIM, i + 1) }
+        _ => (T_DELIM, i + 1)
+    }
+}
+
+/// Splits `s[from..end]`, replacing what `out` held.
+pub fn css_tokens(s: [u8], from: u64, end: u64, mut out: Vec<Token>) {
+    out.clear()
+    let i = from
+    while i < end {
+        let (kind, e) = read_token(s, i, end)
+        out.push(Token { kind, end: e.to_u32() })
+        i = e
+    }
+}
+
+/// Appends the character an escape stands for; `s` is the text after its backslash.
+priv fn push_css_escape(s: [u8], mut out: std.bytes.Bytes) {
+    if s.len() == 0 { return }
+    if !is_hex(s[0]) {
+        out.push_bytes(s)
+        return
+    }
+    let code: u32 = 0
+    for c in s { if is_hex(c) { code = code * 16 + hex_value(c).to_u32() } }
+    if code == 0 || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff { code = 0xfffd }
+    let _ = out.push_scalar(code)
+}
+
+/// Resolves the escapes in `s[from..to]`. `tail` is the offset past the whole token.
+pub fn decode_css(s: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let i = from
+    while i < to {
+        if s[i] != '\\' {
+            out.push_byte(s[i])
+            i += 1
+        } else if i + 1 >= to {
+            return
+        } else if css_newline(s[i + 1]) {
+            i += if s[i + 1] == '\r' && at(s, i + 2, to) == '\n' { 3u64 } else { 2u64 }
+        } else {
+            let e = skip_escape(s, i, to)
+            // A multi-byte character after the backslash stays whole.
+            while e < to && s[e] >= 0x80 && s[e] < 0xc0 { e += 1 }
+            push_css_escape(s[i + 1..e], mut out)
+            i = e
+        }
+    }
+}
+
+priv fn push_control(c: u8, mut out: std.bytes.Bytes) {
+    out.push_byte('\\')
+    let digits: [u8; 16] = b"0123456789abcdef"
+    if c >= 16 { out.push_byte(digits[(c >> 4).to_u64()]) }
+    out.push_byte(digits[(c & 15).to_u64()])
+}
+
+/// Writes `s` as a CSS string between `quote`s.
+pub fn encode_css_string(s: [u8], quote: u8, mut out: std.bytes.Bytes) {
+    out.push_byte(quote)
+    let hex = false
+    for c in s {
+        if c == 0 {
+            out.push_str("\u{fffd}")
+        } else if c < 32 || c == 127 {
+            push_control(c, mut out)
+            hex = true
+        } else {
+            if c == quote || c == '\\' {
+                out.push_byte('\\')
+            } else if hex && (is_hex(c) || css_space(c)) {
+                out.push_byte(' ')
+            }
+            out.push_byte(c)
+            hex = false
+        }
+    }
+    out.push_byte(quote)
+}
+
+/// Writes `s` as an unquoted `url()`.
+pub fn encode_css_url(s: [u8], mut out: std.bytes.Bytes) {
+    out.push_str("url(")
+    let hex = false
+    for c in s {
+        if c == 0 {
+            out.push_str("\u{fffd}")
+        } else if c < 32 || c == 127 {
+            push_control(c, mut out)
+            hex = true
+        } else {
+            if c == ' ' || c == '\\' || c == '"' || c == '\'' || c == '(' || c == ')' {
+                out.push_byte('\\')
+            } else if hex && is_hex(c) {
+                out.push_byte(' ')
+            }
+            out.push_byte(c)
+            hex = false
+        }
+    }
+    out.push_byte(')')
+}
+
+/// A token's place in the table of pairs that need a space between them.
+@inline
+priv fn pair_class(kind: u32, c: u8) -> u32 {
+    if kind != T_DELIM { return if kind <= T_COMMENT { kind } else { 0 } }
+    match c {
+        '#' => 26
+        '-' => 27
+        '@' => 28
+        '.' => 29
+        '+' => 30
+        '/' => 31
+        '*' => 32
+        '%' => 33
+        _ => 0
+    }
+}
+
+const NAMES_AFTER: u64 = (1 << 1) | (1 << 2) | (1 << 7) | (1 << 8) | (1 << 15)
+const NUMBERS_AFTER: u64 = (1 << 10) | (1 << 11) | (1 << 12)
+const MINUS: u64 = 1 << 27
+
+/// Does css-tree write a space between a token of class `prev` and one of class `next`?
+priv fn needs_space(prev: u32, next: u32) -> bool {
+    let set: u64 = match prev {
+        1 => NAMES_AFTER | NUMBERS_AFTER | MINUS | (1 << 21) | (1 << 4)
+        3 => NAMES_AFTER | NUMBERS_AFTER | MINUS | (1 << 21) | (1 << 5) | (1 << 16)
+        4 => NAMES_AFTER | NUMBERS_AFTER | MINUS | (1 << 4)
+        12 => NAMES_AFTER | NUMBERS_AFTER | MINUS | (1 << 4)
+        26 => NAMES_AFTER | NUMBERS_AFTER | MINUS
+        27 => NAMES_AFTER | NUMBERS_AFTER | MINUS
+        10 => NAMES_AFTER | NUMBERS_AFTER | (1 << 33)
+        28 => NAMES_AFTER | MINUS
+        29 => NUMBERS_AFTER
+        30 => NUMBERS_AFTER
+        31 => 1 << 32
+        11 => (1 << 11) | (1 << 12) | (1 << 2) | MINUS
+        22 => (1 << 1) | (1 << 2) | (1 << 11) | (1 << 12) | (1 << 4) | MINUS
+        _ => 0
+    };
+    (set >> next) & 1 == 1
+}
+
+/// The text a style sheet is written into, and the token written last.
+pub struct CssOut {
+    pub text: std.bytes.Bytes
+    pub prev: u32
+    pub tokens: Vec<Token>
+    /// css-tree 3 leaves the text of raw values alone; css-tree 2 spaces it too.
+    pub modern: bool
+}
+
+pub fn CssOut.new(modern: bool) -> CssOut { CssOut { text: std.bytes.Bytes.new(), prev: 0, tokens: [], modern } }
+
+pub fn CssOut.clear(mut o: CssOut) {
+    o.text.clear()
+    o.prev = 0
+}
+
+/// Notes a token starting with `c` and writes the space it needs before it.
+priv fn before_token(mut o: CssOut, kind: u32, c: u8, bare: bool) {
+    let next = pair_class(kind, c)
+    let look = next
+    if (c == '-' && kind != T_IDENT && kind != T_FUNCTION && kind != T_CDC) || c == '+' { look = pair_class(T_DELIM, c) }
+    if !bare && needs_space(o.prev, look) { o.text.push_byte(' ') }
+    o.prev = next
+}
+
+/// Writes one token whose text is `head` then `rest`.
+pub fn put_token(mut o: CssOut, kind: u32, head: [u8], rest: [u8]) {
+    let c = if head.len() > 0 { head[0] } else if rest.len() > 0 { rest[0] } else { 0u8 }
+    before_token(mut o, kind, c, false)
+    o.text.push_bytes(head)
+    o.text.push_bytes(rest)
+    if kind == T_DELIM && c == '\\' { o.text.push_byte('\n') }
+}
+
+/// Splits `s` into tokens and writes them.
+pub fn put_raw(mut o: CssOut, s: [u8]) {
+    css_tokens(s, 0, s.len(), mut o.tokens)
+    let a: u64 = 0
+    for i in 0..o.tokens.len() {
+        let t = o.tokens[i]
+        let e = t.end.to_u64()
+        before_token(mut o, t.kind, s[a], o.modern && a != 0)
+        o.text.push_bytes(s[a..e])
+        if t.kind == T_DELIM && s[a] == '\\' { o.text.push_byte('\n') }
+        a = e
+    }
+}

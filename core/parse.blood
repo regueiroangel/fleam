@@ -1,0 +1,598 @@
+/// A strict XML reader with the behaviour of the `sax` parser SVGO configures: the same trees, the
+/// same tolerated oddities and the same error texts.
+namespace fleam
+
+/// Input SVGO also refuses. `at` is the byte offset just past the offending character.
+pub struct ParseError { pub reason: str, pub at: u64 }
+
+/// An entity whose text holds markup must be expanded in place and the input read again.
+struct Expand { at: u64, end: u64, value: std.bytes.Bytes }
+
+struct Entity { name: std.bytes.Bytes, value: std.bytes.Bytes }
+
+@derive(Copy)
+struct Binding { prefix: Span, bound: bool, depth: u32 }
+
+struct Reader {
+    entities: Vec<Entity>
+    bindings: Vec<Binding>
+    entity_count: u32
+}
+
+const MAX_ENTITIES: u32 = 512
+
+@inline
+priv fn name_start(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == ':' || c >= 0x80 }
+@inline
+priv fn name_body(c: u8) -> bool { name_start(c) || is_digit(c) || c == '-' || c == '.' }
+
+priv fn bad<T>(reason: str, at: u64) -> T fails { ParseError } { fail ParseError { reason: reason.clone(), at } }
+
+/// The bytes of the Unicode white space at `i` that `String.prototype.trim` removes, or 0.
+pub fn js_space_at(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == ' ' || (c >= 9 && c <= 13) { return 1 }
+    if c < 0xc2 { return 0 }
+    let left = s.len() - i
+    if c == 0xc2 { return if left > 1 && s[i + 1] == 0xa0 { 2 } else { 0 } }
+    if left < 3 { return 0 }
+    let d = s[i + 1]
+    let e = s[i + 2]
+    let hit = (c == 0xe1 && d == 0x9a && e == 0x80)
+        || (c == 0xe2 && d == 0x80 && (e <= 0x8a || e == 0xa8 || e == 0xa9 || e == 0xaf))
+        || (c == 0xe2 && d == 0x81 && e == 0x9f)
+        || (c == 0xe3 && d == 0x80 && e == 0x80)
+        || (c == 0xef && d == 0xbb && e == 0xbf)
+    if hit { 3 } else { 0 }
+}
+
+/// The range `String.prototype.trim` keeps.
+pub fn js_trim_range(s: [u8]) -> Span {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b {
+        let k = js_space_at(s, a)
+        if k == 0 { break }
+        a += k
+    }
+    while b > a {
+        if js_space_at(s, b - 1) == 1 {
+            b -= 1
+        } else if b - a >= 2 && s[b - 2] == 0xc2 && js_space_at(s, b - 2) == 2 {
+            b -= 2
+        } else if b - a >= 3 && s[b - 3] >= 0xe1 && js_space_at(s, b - 3) == 3 {
+            b -= 3
+        } else {
+            break
+        }
+    }
+    Span { off: a.to_u32(), len: (b - a).to_u32() }
+}
+
+pub fn js_trim(s: [u8]) -> [u8] from { s } {
+    let r = js_trim_range(s)
+    s[r.off.to_u64()..(r.off + r.len).to_u64()]
+}
+
+/// Collects `<!ENTITY name "value">` declarations from `from` to the end of the source.
+priv fn read_entities(mut r: Reader, src: [u8], from: u64) {
+    let i = from
+    let n = src.len()
+    let key: [u8; 8] = b"<!ENTITY"
+    loop {
+        i = std.bytes.find(src, i, n, key)
+        if i >= n { return }
+        i += 8
+        let p = i
+        while p < n && js_space_at(src, p) > 0 { p += js_space_at(src, p) }
+        if p == i { continue }
+        let name = p
+        while p < n && js_space_at(src, p) == 0 { p += 1 }
+        let name_end = p
+        while p < n && js_space_at(src, p) > 0 { p += js_space_at(src, p) }
+        if name_end == name || p == name_end || p >= n || !(src[p] == '"' || src[p] == '\'') { continue }
+        let close = std.bytes.find_byte(src, p + 1, n, src[p])
+        if close >= n || close == p + 1 { continue }
+        let e = close + 1
+        while e < n && js_space_at(src, e) > 0 { e += js_space_at(src, e) }
+        if e >= n || src[e] != '>' { continue }
+        let ent = Entity { name: std.bytes.Bytes.new(), value: std.bytes.Bytes.new() }
+        ent.name.push_bytes(src[name..name_end])
+        ent.value.push_bytes(src[p + 1..close])
+        r.entities.push(move ent)
+        i = e
+    }
+}
+
+priv fn is_xml_char(n: u32) -> bool {
+    n == 9 || n == 10 || n == 13 || (n >= 0x20 && n <= 0xd7ff) || (n >= 0xe000 && n <= 0xfffd) || (n >= 0x10000 && n <= 0x10ffff)
+}
+
+/// The five predefined entities, matched exactly or in lower case; 0 for another name.
+priv fn builtin_entity(s: [u8]) -> u8 {
+    let low = std.bytes.Bytes.new()
+    for c in s { low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    if std.bytes.eq(low, b"amp") {
+        '&'
+    } else if std.bytes.eq(low, b"lt") {
+        '<'
+    } else if std.bytes.eq(low, b"gt") {
+        '>'
+    } else if std.bytes.eq(low, b"quot") {
+        '"'
+    } else if std.bytes.eq(low, b"apos") {
+        '\''
+    } else {
+        0
+    }
+}
+
+/// Appends the text of the reference at `at` (an `&`) and returns the offset after its `;`.
+/// `quote` is the attribute's delimiter, or 0 in text.
+priv fn read_reference(mut r: Reader, src: [u8], at: u64, quote: u8, mut out: std.bytes.Bytes) -> u64 fails { ParseError, Expand } {
+    let i = at + 1
+    let n = src.len()
+    while i < n && (name_start(src[i]) || src[i] == '#' || (i > at + 1 && name_body(src[i]))) { i += 1 }
+    if i >= n { return n }
+    if src[i] != ';' { return bad("Invalid character in entity name", i + 1)? }
+    let name = src[at + 1..i]
+    let end = i + 1
+    // Later declarations of a name replace earlier ones.
+    let k = r.entities.len()
+    while k > 0 {
+        k -= 1
+        if !std.bytes.eq(r.entities[k].name, name) { continue }
+        let v: [u8] = r.entities[k].value
+        if v.len() == 1 && (v[0] == '&' || v[0] == '<' || v[0] == '>' || v[0] == '"' || v[0] == '\'') {
+            out.push_bytes(v)
+            return end
+        }
+        r.entity_count += 1
+        if r.entity_count > MAX_ENTITIES { return bad("Parsed entity count exceeds max entity count", end)? }
+        let markup = false
+        for c in v {
+            if c == '&' || (quote == 0 && c == '<') || (quote != 0 && c == quote) { markup = true }
+        }
+        if markup {
+            let value = std.bytes.Bytes.new()
+            value.push_bytes(v)
+            fail Expand { at, end, value }
+        }
+        out.push_bytes(v)
+        return end
+    }
+    let b = builtin_entity(name)
+    if b != 0 {
+        out.push_byte(b)
+        return end
+    }
+    if name.len() > 1 && name[0] == '#' {
+        let hex = name[1] == 'x' || name[1] == 'X'
+        let j: u64 = if hex { 2 } else { 1 }
+        let v: u32 = 0
+        let ok = j < name.len()
+        while j < name.len() && ok {
+            let c = name[j]
+            let d: u32 = if is_digit(c) {
+                (c - '0').to_u32()
+            } else if hex && c >= 'a' && c <= 'f' {
+                (c - 'a').to_u32() + 10
+            } else if hex && c >= 'A' && c <= 'F' {
+                (c - 'A').to_u32() + 10
+            } else {
+                99
+            }
+            if d == 99 || v > 0x110000 { ok = false } else { v = v * (if hex { 16u32 } else { 10u32 }) + d }
+            j += 1
+        }
+        if ok && is_xml_char(v) {
+            if !(v == '&' || v == '<' || v == '>' || v == '"' || v == '\'') {
+                r.entity_count += 1
+                if r.entity_count > MAX_ENTITIES { return bad("Parsed entity count exceeds max entity count", end)? }
+            }
+            let _ = out.push_scalar(v)
+            return end
+        }
+    }
+    bad("Invalid character entity", end)?
+}
+
+/// The offset of the first `<` or `&` at or after `from`, or the length.
+@inline
+priv fn find_markup(src: [u8], from: u64) -> u64 {
+    let i = from
+    let n = src.len()
+    while i < n && src[i] != '<' && src[i] != '&' { i += 1 }
+    i
+}
+
+/// Emits the pending text node under `cur`, trimmed outside text elements.
+priv fn flush_text(mut d: Doc, mut pending: std.bytes.Bytes, cur: u32, src: [u8], from: u64, to: u64, owned: bool) {
+    if !owned && from == to { return }
+    if cur == 0 {
+        pending.clear()
+        return
+    }
+    let keep = (name_flags(d.node(cur).name) & EL_TEXT) != 0
+    if owned {
+        if keep {
+            if pending.len() > 0 {
+                let sp = d.add_text(pending)
+                let _ = d.append(cur, .Text, NIL, sp)
+            }
+        } else {
+            let t = js_trim_range(pending)
+            if t.len > 0 {
+                let sp = d.add_text(pending.view_range(t.off.to_u64(), (t.off + t.len).to_u64()))
+                let _ = d.append(cur, .Text, NIL, sp)
+            }
+        }
+        pending.clear()
+    } else {
+        let sp = Span { off: from.to_u32(), len: (to - from).to_u32() }
+        if !keep {
+            let t = js_trim_range(src[from..to])
+            if t.len == 0 { return }
+            sp = Span { off: sp.off + t.off, len: t.len }
+        }
+        let _ = d.append(cur, .Text, NIL, sp)
+    }
+}
+
+/// Is `prefix` bound to a non-empty namespace in scope?
+priv fn prefix_bound(r: Reader, names: [u8], prefix: [u8]) -> bool {
+    if std.bytes.eq(prefix, b"xml") || std.bytes.eq(prefix, b"xmlns") { return true }
+    let k = r.bindings.len()
+    while k > 0 {
+        k -= 1
+        let b = r.bindings[k]
+        if std.bytes.eq(names[b.prefix.off.to_u64()..(b.prefix.off + b.prefix.len).to_u64()], prefix) { return b.bound }
+    }
+    false
+}
+
+priv fn quoted_error(what: str, name: [u8]) -> str {
+    let m: str = what.clone()
+    m.push("\"")
+    m.push(std.text.from_utf8_lossy(name))
+    m.push("\"")
+    m
+}
+
+/// Checks the prefixes of the finished start tag `el`, as `sax` does with `xmlns: true`.
+priv fn check_prefixes(d: Doc, mut r: Reader, src: [u8], el: u32, tag: Span, depth: u32, at: u64) fails { ParseError } {
+    let a = d.node(el).attr
+    while a != NIL {
+        let rec = d.attrs[a.to_u64()]
+        let name = d.names.text_of(rec.name)
+        if rec.name == N_XMLNS_XLINK || (name.len() > 6 && std.bytes.starts_with(name, b"xmlns:")) {
+            // The attribute name sits in the names table; find its spelling in the source instead.
+            let off = std.bytes.find(src, tag.off.to_u64(), at, name)
+            r.bindings.push(Binding { prefix: Span { off: off.to_u32() + 6, len: name.len().to_u32() - 6 }, bound: rec.value.len > 0, depth })
+        }
+        a = rec.next
+    }
+    let t = src[tag.off.to_u64()..(tag.off + tag.len).to_u64()]
+    let c = std.bytes.find_byte(t, 0, t.len(), ':')
+    if c > 0 && c < t.len() && !prefix_bound(r, src, t[..c]) {
+        bad<()>(quoted_error("Unbound namespace prefix: ", t), at)?
+    }
+    a = d.node(el).attr
+    while a != NIL {
+        let rec = d.attrs[a.to_u64()]
+        let name = d.names.text_of(rec.name)
+        let k = std.bytes.find_byte(name, 0, name.len(), ':')
+        if k > 0 && k < name.len() && !prefix_bound(r, src, name[..k]) {
+            bad<()>(quoted_error("Unbound namespace prefix: ", name[..k]), at)?
+        }
+        a = rec.next
+    }
+}
+
+/// Reads a doctype whose text starts at `at`; returns the offset after its `>`.
+priv fn read_doctype(mut d: Doc, mut r: Reader, src: [u8], at: u64) -> u64 fails { ParseError } {
+    let i = at
+    let n = src.len()
+    let out = std.bytes.Bytes.new()
+    let subset = false
+    let quote: u8 = 0
+    while i < n {
+        let c = src[i]
+        i += 1
+        if quote != 0 {
+            out.push_byte(c)
+            if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' {
+            out.push_byte(c)
+            quote = c
+        } else if subset && c == '<' && i + 2 < n && src[i] == '!' && src[i + 1] == '-' && src[i + 2] == '-' {
+            let e = std.bytes.find(src, i + 3, n, b"--")
+            if e + 2 >= n { return n }
+            if src[e + 2] != '>' { bad<()>("Malformed comment", e + 3)? }
+            if e > i + 3 { add_comment(mut d, 0, src, i + 3, e) }
+            i = e + 3
+        } else if subset && c == ']' {
+            out.push_byte(c)
+            subset = false
+        } else if !subset && c == '[' {
+            out.push_byte(c)
+            subset = true
+        } else if !subset && c == '>' {
+            let sp = d.add_text(out)
+            let _ = d.append(0, .Doctype, NIL, sp)
+            let b = std.bytes.find_byte(out, 0, out.len(), '[')
+            if b < out.len() { read_entities(mut r, src, b) }
+            return i
+        } else {
+            out.push_byte(c)
+        }
+    }
+    n
+}
+
+priv fn add_comment(mut d: Doc, cur: u32, src: [u8], from: u64, to: u64) {
+    let t = js_trim_range(src[from..to])
+    let _ = d.append(cur, .Comment, NIL, Span { off: from.to_u32() + t.off, len: t.len })
+}
+
+/// One pass over `src`, whose bytes are already the start of `d.buf`.
+priv fn read_document(mut d: Doc, mut r: Reader, src: [u8]) fails { ParseError, Expand } {
+    let n = src.len()
+    let i: u64 = 0
+    let cur: u32 = 0
+    let depth: u32 = 0
+    let saw_root = false
+    let closed_root = false
+    let saw_doctype = false
+    let value = std.bytes.Bytes.new()
+    // Text gathered since the last tag, when it is not one range of the source.
+    let pending = std.bytes.Bytes.new()
+    if n >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf { i = 3 }
+    loop {
+        // Text up to the next tag.
+        let from = i
+        let owned = false
+        if saw_root && !closed_root {
+            i = find_markup(src, i)
+            while i < n && src[i] == '&' {
+                if !owned {
+                    owned = true
+                    pending.clear()
+                    pending.push_bytes(src[from..i])
+                }
+                i = read_reference(mut r, src, i, 0, mut pending)?
+                let e = find_markup(src, i)
+                pending.push_bytes(src[i..e])
+                i = e
+            }
+        } else {
+            while i < n && is_ws(src[i]) { i += 1 }
+            if i < n && src[i] != '<' {
+                let w = std.bytes.utf8_step(src, i) ?? 1
+                bad<()>(if saw_root || saw_doctype || from > 0 { "Text data outside of root node." } else { "Non-whitespace before first tag." }, i + w)?
+            }
+        }
+        if i >= n {
+            if saw_root && !closed_root { bad<()>("Unclosed root tag", n)? }
+            return
+        }
+        let text_end = i
+        i += 1
+        while i < n && is_ws(src[i]) { i += 1 }
+        if i >= n {
+            if saw_root && !closed_root { bad<()>("Unclosed root tag", n)? }
+            return
+        }
+        let c = src[i]
+        flush_text(mut d, mut pending, cur, src, from, text_end, owned)
+        if name_start(c) {
+            let start = i
+            while i < n && name_body(src[i]) { i += 1 }
+            let tag = Span { off: start.to_u32(), len: (i - start).to_u32() }
+            let name = d.names.intern(src[start..i])
+            let el = d.append(cur, .Element, name, Span { off: 0, len: 0 })
+            let colon = std.bytes.find_byte(src, start, i, ':') < i
+            let last = NIL
+            if i < n && !is_ws(src[i]) && src[i] != '>' && src[i] != '/' { bad<()>("Invalid character in tag name", i + 1)? }
+            let closed = false
+            loop {
+                while i < n && is_ws(src[i]) { i += 1 }
+                if i >= n { bad<()>("Unclosed root tag", n)? }
+                let a = src[i]
+                if a == '>' {
+                    i += 1
+                    break
+                }
+                if a == '/' {
+                    i += 1
+                    if i >= n || src[i] != '>' { bad<()>("Forward-slash in opening tag not followed by >", i + 1)? }
+                    i += 1
+                    closed = true
+                    break
+                }
+                if !name_start(a) { bad<()>("Invalid attribute name", i + 1)? }
+                let as_ = i
+                while i < n && name_body(src[i]) { i += 1 }
+                let ae = i
+                while i < n && is_ws(src[i]) { i += 1 }
+                if i >= n { bad<()>("Unclosed root tag", n)? }
+                if src[i] != '=' {
+                    bad<()>(if i > ae || src[i] == '>' { "Attribute without value" } else { "Invalid attribute name" }, i + 1)?
+                }
+                i += 1
+                while i < n && is_ws(src[i]) { i += 1 }
+                if i >= n { bad<()>("Unclosed root tag", n)? }
+                let q = src[i]
+                if q != '"' && q != '\'' { bad<()>("Unquoted attribute value", i + 1)? }
+                i += 1
+                let vs = i
+                while i < n && src[i] != q && src[i] != '&' { i += 1 }
+                let sp = Span { off: vs.to_u32(), len: (i - vs).to_u32() }
+                if i < n && src[i] == '&' {
+                    value.clear()
+                    value.push_bytes(src[vs..i])
+                    while i < n && src[i] != q {
+                        if src[i] == '&' {
+                            i = read_reference(mut r, src, i, q, mut value)?
+                        } else {
+                            let e = i
+                            while e < n && src[e] != q && src[e] != '&' { e += 1 }
+                            value.push_bytes(src[i..e])
+                            i = e
+                        }
+                    }
+                    sp = d.add_text(value)
+                }
+                if i >= n { bad<()>("Unclosed root tag", n)? }
+                i += 1
+                if i < n && !is_ws(src[i]) && src[i] != '>' && src[i] != '/' {
+                    bad<()>(if name_start(src[i]) { "No whitespace between attributes" } else { "Invalid attribute name" }, i + 1)?
+                }
+                let an = d.names.intern(src[as_..ae])
+                if std.bytes.find_byte(src, as_, ae, ':') < ae { colon = true }
+                // A repeated attribute keeps its first place and takes the last value.
+                let prior = d.find_attr(el, an)
+                if prior != NIL {
+                    d.attrs[prior.to_u64()].value = sp
+                } else {
+                    let id = d.attrs.len().to_u32()
+                    d.attrs.push(Attr { name: an, next: NIL, value: sp })
+                    if last == NIL { d.nodes[el.to_u64()].attr = id } else { d.attrs[last.to_u64()].next = id }
+                    last = id
+                }
+            }
+            if colon { check_prefixes(d, mut r, src, el, tag, depth + 1, i)? }
+            saw_root = true
+            if closed {
+                while r.bindings.len() > 0 && r.bindings[r.bindings.len() - 1].depth > depth { r.bindings.truncate(r.bindings.len() - 1) }
+                if depth == 0 { closed_root = true }
+            } else {
+                depth += 1
+                cur = el
+            }
+        } else if c == '/' {
+            i += 1
+            while i < n && is_ws(src[i]) { i += 1 }
+            let start = i
+            while i < n && name_body(src[i]) { i += 1 }
+            if i >= n { bad<()>("Unclosed root tag", n)? }
+            let end = i
+            while i < n && is_ws(src[i]) { i += 1 }
+            if i >= n { bad<()>("Unclosed root tag", n)? }
+            if start == end || !name_start(src[start]) { bad<()>("Invalid tagname in closing tag.", start + 1)? }
+            if src[i] != '>' {
+                bad<()>(if i > end { "Invalid characters in closing tag" } else { "Invalid tagname in closing tag" }, i + 1)?
+            }
+            i += 1
+            if cur == 0 {
+                let m: str = "Unmatched closing tag: "
+                m.push(std.text.from_utf8_lossy(src[start..end]))
+                bad<()>(m, i)?
+            }
+            if !std.bytes.eq(d.names.text_of(d.node(cur).name), src[start..end]) { bad<()>("Unexpected close tag", i)? }
+            depth -= 1
+            while r.bindings.len() > 0 && r.bindings[r.bindings.len() - 1].depth > depth { r.bindings.truncate(r.bindings.len() - 1) }
+            cur = d.node(cur).parent
+            if depth == 0 { closed_root = true }
+        } else if c == '!' {
+            i += 1
+            if i + 1 < n && src[i] == '-' && src[i + 1] == '-' {
+                i += 2
+                let e = std.bytes.find(src, i, n, b"--")
+                if e + 2 >= n {
+                    if saw_root && !closed_root { bad<()>("Unclosed root tag", n)? }
+                    return
+                }
+                if src[e + 2] != '>' { bad<()>("Malformed comment", e + 3)? }
+                if e > i { add_comment(mut d, cur, src, i, e) }
+                i = e + 3
+            } else if i + 7 <= n && std.bytes.eq(src[i..i + 7], b"[CDATA[") {
+                i += 7
+                let e = std.bytes.find(src, i, n, b"]]>")
+                if e >= n { bad<()>("Unclosed root tag", n)? }
+                if e > i { let _ = d.append(cur, .Cdata, NIL, Span { off: i.to_u32(), len: (e - i).to_u32() }) }
+                i = e + 3
+            } else if i + 7 <= n && eq_ignore_case(src[i..i + 7], b"doctype") {
+                if saw_doctype || saw_root { bad<()>("Inappropriately located doctype declaration", i + 7)? }
+                saw_doctype = true
+                i = read_doctype(mut d, mut r, src, i + 7)?
+            } else {
+                // An SGML declaration: skipped.
+                i = std.bytes.find_byte(src, i, n, '>')
+                if i < n { i += 1 }
+            }
+        } else if c == '?' {
+            i += 1
+            let start = i
+            while i < n && !is_ws(src[i]) && src[i] != '?' { i += 1 }
+            let end = i
+            while i < n && is_ws(src[i]) { i += 1 }
+            let e = std.bytes.find(src, i, n, b"?>")
+            if e >= n {
+                if saw_root && !closed_root { bad<()>("Unclosed root tag", n)? }
+                return
+            }
+            let name = d.names.intern(src[start..end])
+            let _ = d.append(cur, .Instruction, name, Span { off: i.to_u32(), len: (e - i).to_u32() })
+            i = e + 2
+        } else {
+            bad<()>("Unencoded <", i + 1)?
+        }
+    }
+}
+
+pub fn eq_ignore_case(a: [u8], lower: [u8]) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let c = a[i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != lower[i] { return false }
+    }
+    true
+}
+
+/// Reads `src` into `d`, replacing what it held.
+pub fn parse_svg(mut d: Doc, src: [u8]) fails { ParseError } {
+    let grown = std.bytes.Bytes.new()
+    let rounds: u32 = 0
+    loop {
+        d.reset()
+        let text: [u8] = if rounds == 0 { src } else { grown.view_of() }
+        d.buf.reserve(text.len() + text.len() / 2 + 64)
+        d.buf.push_bytes(text)
+        d.nodes.reserve(text.len() / 96)
+        d.attrs.reserve(text.len() / 48)
+        let r = Reader { entities: [], bindings: [], entity_count: 0 }
+        let again: Option<Expand> = try {
+            read_document(mut d, mut r, text)?
+            .None
+        } catch {
+            Expand { at, end, value } => .Some(Expand { at, end, value: value.clone() })
+            ParseError { reason, at } => fail ParseError { reason: reason.clone(), at }
+        }
+        let .Some(x) = again else { return }
+        rounds += 1
+        if rounds > MAX_ENTITIES { bad<()>("Parsed entity count exceeds max entity count", x.end)? }
+        let next = std.bytes.Bytes.with_capacity(text.len() + x.value.len())
+        next.push_bytes(text[..x.at])
+        next.push_bytes(x.value)
+        next.push_bytes(text[x.end..])
+        grown = move next
+    }
+}
+
+/// `line:column` of a byte offset, as SVGO reports them.
+pub fn line_column(src: [u8], at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let col: u64 = 0
+    let end = if at > src.len() { src.len() } else { at }
+    for i in 0..end {
+        let c = src[i]
+        if c == '\n' {
+            line += 1
+            col = 0
+        } else if (c & 0xc0) != 0x80 {
+            col += if c >= 0xf0 { 2 } else { 1 }
+        }
+    };
+    (line, col)
+}

@@ -1,0 +1,1514 @@
+/// A CSS syntax tree read and written as css-tree does it: version 2 rules, which csso uses, or
+/// version 3 rules, which SVGO uses itself.
+namespace fleam
+
+@derive(Copy, Eq)
+pub enum CssKind {
+    StyleSheet, Atrule, AtrulePrelude, Rule, SelectorList, Selector, Block, DeclarationList, Declaration, Value, Raw, Comment, Cdo, Cdc
+    TypeSelector, IdSelector, ClassSelector, AttributeSelector, PseudoClass, PseudoElement, Combinator, Nesting, Nth, AnPlusB
+    Identifier, Number, Percentage, Dimension, Hash, String, Url, Function, Parentheses, Brackets, Operator, UnicodeRange
+    MediaQueryList, MediaQuery, MediaFeature, Ratio
+}
+
+/// Marks a span that is absent, as opposed to empty.
+pub const NO_SPAN: Span = Span { off: 0xffff_ffff, len: 0 }
+
+@derive(Copy)
+pub struct CssNode {
+    pub kind: CssKind
+    /// Set on a function or pseudo-class written with parentheses.
+    pub parens: bool
+    /// A declaration's `!important`: 0 none, 1 plain, 2 spelled otherwise in `more`.
+    /// On an operator, bit 1 is a space before it and bit 2 one after it.
+    pub flag: u8
+    pub text: Span
+    pub more: Span
+    /// Children that are not in the list: a prelude or value, then a block.
+    pub a: u32
+    pub b: u32
+    pub first: u32
+    pub last: u32
+    pub next: u32
+    pub prev: u32
+    pub parent: u32
+    /// Interned spelling, and what csso notes beside it.
+    pub id: u32
+    pub mark: u32
+    pub length: u32
+}
+
+const BLANK: CssNode = CssNode {
+    kind: .Raw, parens: false, flag: 0, text: Span { off: 0, len: 0 }, more: NO_SPAN, a: NIL, b: NIL
+    first: NIL, last: NIL, next: NIL, prev: NIL, parent: NIL, id: NIL, mark: NIL, length: 0
+}
+
+/// A walk over the list of `list`, kept right while the list changes.
+@derive(Copy)
+struct Cursor { list: u32, prev: u32, next: u32 }
+
+@derive(Copy)
+struct CssError {}
+
+pub struct Css {
+    pub nodes: Vec<CssNode>
+    pub src: std.bytes.Bytes
+    pub modern: bool
+    /// Is each value parsed, or kept as text?
+    pub values: bool
+    tokens: Vec<Token>
+    balance: Vec<u32>
+    from: u32
+    index: u32
+    kind: u32
+    start: u32
+    end: u32
+    eof: bool
+    /// Where the text being parsed ends; escapes are resolved into the space after it.
+    limit: u32
+    cursors: Vec<Cursor>
+}
+
+pub fn Css.new(modern: bool) -> Css {
+    Css { nodes: [], src: std.bytes.Bytes.new(), modern, values: true, tokens: [], balance: [], from: 0, index: 0, kind: 0, start: 0, end: 0, eof: true, limit: 0, cursors: [] }
+}
+
+pub fn Css.reset(mut c: Css) {
+    c.nodes.clear()
+    c.src.clear()
+    c.cursors.clear()
+}
+
+@inline
+pub fn Css.node(c: Css, i: u32) -> CssNode { c.nodes[i.to_u64()] }
+
+@inline
+pub fn Css.text(c: Css, s: Span) -> [u8] from { c } { c.src.view_range(s.off.to_u64(), s.off.to_u64() + s.len.to_u64()) }
+
+@inline
+pub fn Css.name(c: Css, i: u32) -> [u8] from { c } { c.text(c.nodes[i.to_u64()].text) }
+
+pub fn Css.add_text(mut c: Css, s: [u8]) -> Span {
+    let off = c.src.len().to_u32()
+    c.src.push_bytes(s)
+    Span { off, len: s.len().to_u32() }
+}
+
+pub fn Css.add(mut c: Css, kind: CssKind, text: Span) -> u32 {
+    let n = BLANK
+    n.kind = kind
+    n.text = text
+    c.nodes.push(n)
+    c.nodes.len().to_u32() - 1
+}
+
+/// A new node like `i`, sharing its children.
+pub fn Css.twin(mut c: Css, i: u32) -> u32 {
+    let n = c.node(i)
+    n.next = NIL
+    n.prev = NIL
+    n.parent = NIL
+    c.nodes.push(n)
+    c.nodes.len().to_u32() - 1
+}
+
+// ---- lists -------------------------------------------------------------------------------------
+
+priv fn move_cursors(mut c: Css, list: u32, prev_old: u32, prev_new: u32, next_old: u32, next_new: u32) {
+    for k in 0..c.cursors.len() {
+        if c.cursors[k].list != list { continue }
+        if c.cursors[k].prev == prev_old { c.cursors[k].prev = prev_new }
+        if c.cursors[k].next == next_old { c.cursors[k].next = next_new }
+    }
+}
+
+/// Takes `i` out of the list that holds it.
+pub fn Css.remove(mut c: Css, i: u32) {
+    let n = c.node(i)
+    if n.parent == NIL { return }
+    move_cursors(mut c, n.parent, i, n.prev, i, n.next)
+    if n.prev != NIL { c.nodes[n.prev.to_u64()].next = n.next } else { c.nodes[n.parent.to_u64()].first = n.next }
+    if n.next != NIL { c.nodes[n.next.to_u64()].prev = n.prev } else { c.nodes[n.parent.to_u64()].last = n.prev }
+    c.nodes[i.to_u64()].next = NIL
+    c.nodes[i.to_u64()].prev = NIL
+    c.nodes[i.to_u64()].parent = NIL
+}
+
+/// Puts `i` in the list of `list` before `before`, or at its end.
+pub fn Css.insert(mut c: Css, list: u32, i: u32, before: u32) {
+    let prev = if before == NIL { c.node(list).last } else { c.node(before).prev }
+    move_cursors(mut c, list, prev, i, before, i)
+    if prev != NIL { c.nodes[prev.to_u64()].next = i } else { c.nodes[list.to_u64()].first = i }
+    if before != NIL { c.nodes[before.to_u64()].prev = i } else { c.nodes[list.to_u64()].last = i }
+    c.nodes[i.to_u64()].next = before
+    c.nodes[i.to_u64()].prev = prev
+    c.nodes[i.to_u64()].parent = list
+}
+
+/// Moves every child of `from` before `before` in `list`, or to its end.
+pub fn Css.take_all(mut c: Css, list: u32, from: u32, before: u32) {
+    let i = c.node(from).first
+    while i != NIL {
+        let next = c.node(i).next
+        c.remove(i)
+        c.insert(list, i, before)
+        i = next
+    }
+}
+
+pub fn Css.append(mut c: Css, list: u32, i: u32) { c.insert(list, i, NIL) }
+
+/// Starts a walk forward from `i`, or backward.
+pub fn Css.walk_from(mut c: Css, list: u32, i: u32, back: bool) {
+    c.cursors.push(if back { Cursor { list, prev: i, next: NIL } } else { Cursor { list, prev: NIL, next: i } })
+}
+
+/// The next node of the innermost walk forward, or `NIL`.
+pub fn Css.step(mut c: Css) -> u32 {
+    let k = c.cursors.len() - 1
+    let i = c.cursors[k].next
+    if i != NIL { c.cursors[k].next = c.node(i).next }
+    i
+}
+
+/// The next node of the innermost walk backward, or `NIL`.
+pub fn Css.step_back(mut c: Css) -> u32 {
+    let k = c.cursors.len() - 1
+    let i = c.cursors[k].prev
+    if i != NIL { c.cursors[k].prev = c.node(i).prev }
+    i
+}
+
+pub fn Css.end_walk(mut c: Css) { let _ = c.cursors.try_pop() }
+
+// ---- token stream ------------------------------------------------------------------------------
+
+@inline
+priv fn closer(kind: u32) -> u32 {
+    match kind {
+        2 => T_R_PAREN
+        21 => T_R_PAREN
+        19 => T_R_SQUARE
+        23 => T_R_CURLY
+        _ => T_EOF
+    }
+}
+
+/// Splits `src[from..]` into tokens and pairs its brackets.
+priv fn Css.load(mut c: Css, from: u64) {
+    c.limit = c.src.len().to_u32()
+    css_tokens(c.src, from, c.src.len(), mut c.tokens)
+    let n = c.tokens.len().to_u32()
+    c.balance.clear()
+    let open: Vec<u32> = []
+    for i in 0..n {
+        let kind = c.tokens[i.to_u64()].kind
+        let top = if open.len() == 0 { n } else { open[open.len() - 1] }
+        c.balance.push(top)
+        if top != n && closer(c.tokens[top.to_u64()].kind) == kind {
+            c.balance[top.to_u64()] = i
+            let _ = open.try_pop()
+        } else if closer(kind) != T_EOF {
+            open.push(i)
+        }
+    }
+    // Brackets never closed reach the end; what is inside a pair points at its end.
+    for i in open { c.balance[i.to_u64()] = n }
+    for i in 0..n {
+        let b = c.balance[i.to_u64()]
+        if b < i {
+            let e = c.balance[b.to_u64()]
+            if e != i { c.balance[i.to_u64()] = e }
+        }
+    }
+    c.balance.push(n)
+    c.from = from.to_u32()
+    c.eof = false
+    c.index = 0
+    if n == 0 {
+        c.index = NIL
+        c.next()
+        return
+    }
+    c.kind = c.tokens[0].kind
+    c.start = c.from
+    c.end = c.tokens[0].end
+}
+
+priv fn Css.next(mut c: Css) {
+    let n = if c.index == NIL { 0u32 } else { c.index + 1 }
+    if n.to_u64() < c.tokens.len() {
+        c.index = n
+        c.start = c.end
+        c.kind = c.tokens[n.to_u64()].kind
+        c.end = c.tokens[n.to_u64()].end
+    } else {
+        c.eof = true
+        c.index = c.tokens.len().to_u32()
+        c.kind = T_EOF
+        c.start = c.limit
+        c.end = c.start
+    }
+}
+
+priv fn Css.seek(mut c: Css, index: u32) {
+    if index.to_u64() < c.tokens.len() {
+        c.index = index
+        c.start = c.start_of(index)
+        c.kind = c.tokens[index.to_u64()].kind
+        c.end = c.tokens[index.to_u64()].end
+    } else {
+        c.index = c.tokens.len().to_u32()
+        c.next()
+    }
+}
+
+priv fn Css.start_of(c: Css, index: u32) -> u32 {
+    if index == 0 { return c.from }
+    if index.to_u64() < c.tokens.len() { c.tokens[(index - 1).to_u64()].end } else { c.limit }
+}
+
+@inline
+priv fn Css.byte(c: Css, i: u32) -> u8 { if i < c.limit { c.src.byte(i.to_u64()) } else { 0 } }
+
+priv fn Css.peek(c: Css, ahead: u32) -> u32 {
+    let k = (c.index + ahead).to_u64()
+    if k < c.tokens.len() { c.tokens[k].kind } else { T_EOF }
+}
+
+/// The type of the first token from `ahead` on that is no white space.
+priv fn Css.peek_solid(c: Css, ahead: u32) -> u32 {
+    let k = ahead
+    loop {
+        let t = c.peek(k)
+        if t != T_SPACE && !(c.modern && t == T_COMMENT) { return t }
+        k += 1
+    }
+}
+
+priv fn Css.skip_space(mut c: Css) { while c.kind == T_SPACE || c.kind == T_COMMENT { c.next() } }
+
+@inline
+priv fn Css.is_delim(c: Css, d: u8) -> bool { c.kind == T_DELIM && c.byte(c.start) == d }
+
+priv fn Css.delim_ahead(c: Css, d: u8, ahead: u32) -> bool { c.peek(ahead) == T_DELIM && c.byte(c.start_of(c.index + ahead)) == d }
+
+priv fn Css.eat(mut c: Css, kind: u32) fails { CssError } {
+    if c.kind != kind { fail CssError {} }
+    c.next()
+}
+
+priv fn Css.eat_delim(mut c: Css, d: u8) fails { CssError } {
+    if !c.is_delim(d) { fail CssError {} }
+    c.next()
+}
+
+@inline
+priv fn Css.since(c: Css, start: u32) -> Span { Span { off: start, len: c.start - start } }
+
+priv fn Css.take(mut c: Css, kind: u32) -> Span fails { CssError } {
+    let s = c.start
+    c.eat(kind)?
+    c.since(s)
+}
+
+priv fn Css.token_is(c: Css, lower: [u8]) -> bool { eq_ignore_case(c.src.view_range(c.start.to_u64(), c.end.to_u64()), lower) }
+
+/// Has the current token left the group that `index` is in?
+priv fn Css.at_edge(c: Css, index: u32) -> bool { c.balance[c.index.to_u64()] < index }
+
+@derive(Copy, Eq)
+enum Until { Balance, Curly, CurlyOrSemicolon, BangOrSemicolon, SemicolonIncluded }
+
+/// Keeps the text from token `first` to where `until` says, within the brackets around it.
+priv fn Css.raw(mut c: Css, first: u32, until: Until, trim: bool) -> u32 {
+    let start = c.start_of(first)
+    let n = c.tokens.len().to_u32()
+    let k = first
+    while k < n {
+        let e = c.balance[k.to_u64()]
+        if e < first { break }
+        let b = c.byte(c.start_of(k))
+        let stop = match until {
+            .Balance => false
+            .Curly => b == '{'
+            .CurlyOrSemicolon => b == '{' || b == ';'
+            .BangOrSemicolon => b == '!' || b == ';'
+            .SemicolonIncluded => b == ';'
+        }
+        if stop {
+            if until == .SemicolonIncluded { k += 1 }
+            break
+        }
+        // css-tree 2 walks into a bracket that is never closed.
+        if closer(c.tokens[k.to_u64()].kind) != T_EOF && (c.modern || e < n) { k = e }
+        k += 1
+    }
+    c.seek(k)
+    let end = c.start
+    if trim && c.start > start && c.index > 0 {
+        let p = c.index - 1
+        if c.tokens[p.to_u64()].kind == T_SPACE { end = c.start_of(p) }
+    }
+    c.add(.Raw, Span { off: start, len: if end > start { end - start } else { 0 } })
+}
+
+// ---- parser ------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+enum Grammar { Plain, Selector, Value }
+
+priv fn Css.leaf(mut c: Css, kind: CssKind) -> u32 {
+    let s = Span { off: c.start, len: c.end - c.start }
+    c.next()
+    c.add(kind, s)
+}
+
+priv fn Css.identifier(mut c: Css) -> u32 fails { CssError } {
+    let s = c.take(T_IDENT)?
+    c.add(.Identifier, s)
+}
+
+/// Adds `s` with its escapes resolved.
+priv fn Css.decoded(mut c: Css, from: u32, to: u32) -> Span {
+    let plain = true
+    for i in from..to { if c.byte(i) == '\\' { plain = false } }
+    if plain { return Span { off: from, len: to - from } }
+    let out = std.bytes.Bytes.new()
+    decode_css(c.src, from.to_u64(), to.to_u64(), mut out)
+    c.add_text(out)
+}
+
+priv fn Css.string_text(mut c: Css) -> Span fails { CssError } {
+    let s = c.take(T_STRING)?
+    let quote = c.byte(s.off)
+    let to = s.off + s.len
+    let from = s.off + 1
+    if s.len > 1 && c.byte(to - 1) == quote { to -= 1 }
+    c.decoded(from, to)
+}
+
+priv fn Css.url(mut c: Css) -> u32 fails { CssError } {
+    if c.kind == T_URL {
+        let s = c.take(T_URL)?
+        let from = s.off + 4
+        let to = s.off + s.len
+        if to > from && c.byte(to - 1) == ')' { to -= 1 }
+        while from < to && css_space(c.byte(from)) { from += 1 }
+        while from < to && css_space(c.byte(to - 1)) { to -= 1 }
+        let t = c.decoded(from, to)
+        return c.add(.Url, t)
+    }
+    if c.kind != T_FUNCTION || !c.token_is(b"url(") { fail CssError {} }
+    c.next()
+    c.skip_space()
+    let t = c.string_text()?
+    c.skip_space()
+    if !c.eof { c.eat(T_R_PAREN)? }
+    c.add(.Url, t)
+}
+
+priv fn Css.hex_run(mut c: Css, offset: u32, dash: bool) -> i64 fails { CssError } {
+    let n: i64 = 0
+    let p = c.start + offset
+    while p < c.end {
+        let b = c.byte(p)
+        if b == '-' && dash && n != 0 {
+            let _ = c.hex_run(p + 1 - c.start, false)?
+            return -1
+        }
+        if !is_hex(b) { fail CssError {} }
+        n += 1
+        if n > 6 { fail CssError {} }
+        p += 1
+    }
+    c.next()
+    n
+}
+
+priv fn Css.question_marks(mut c: Css, most: i64) fails { CssError } {
+    let n: i64 = 0
+    while c.is_delim('?') {
+        n += 1
+        if n > most { fail CssError {} }
+        c.next()
+    }
+}
+
+priv fn Css.unicode_range(mut c: Css) -> u32 fails { CssError } {
+    let start = c.start
+    if c.kind != T_IDENT || !c.token_is(b"u") { fail CssError {} }
+    c.next()
+    if c.kind == T_NUMBER {
+        let n = c.hex_run(1, true)?
+        if c.is_delim('?') {
+            c.question_marks(6 - n)?
+        } else if c.kind == T_DIMENSION || c.kind == T_NUMBER {
+            if c.byte(c.start) != '-' { fail CssError {} }
+            let _ = c.hex_run(1, false)?
+        }
+    } else if c.kind == T_DIMENSION {
+        let n = c.hex_run(1, true)?
+        if n > 0 { c.question_marks(6 - n)? }
+    } else {
+        c.eat_delim('+')?
+        if c.kind == T_IDENT {
+            let n = c.hex_run(0, true)?
+            if n > 0 { c.question_marks(6 - n)? }
+        } else if c.is_delim('?') {
+            c.next()
+            c.question_marks(5)?
+        } else {
+            fail CssError {}
+        }
+    }
+    let s = c.since(start)
+    c.add(.UnicodeRange, s)
+}
+
+priv fn Css.function(mut c: Css, g: Grammar) -> u32 fails { CssError } {
+    let name = Span { off: c.start, len: c.end - c.start - 1 }
+    c.next()
+    let f = c.add(.Function, name)
+    c.nodes[f.to_u64()].parens = true
+    if g == .Value && eq_ignore_case(c.text(name), b"expression") {
+        let r = c.raw(c.index, .Balance, false)
+        c.append(f, r)
+    } else if g == .Value && eq_ignore_case(c.text(name), b"var") {
+        c.skip_space()
+        let v = c.identifier()?
+        c.append(f, v)
+        c.skip_space()
+        if c.kind == T_COMMA {
+            let o = c.leaf(.Operator)
+            c.append(f, o)
+            let r = c.raw(c.index, .BangOrSemicolon, false)
+            c.append(f, r)
+        }
+    } else {
+        c.sequence(f, g)?
+    }
+    if !c.eof { c.eat(T_R_PAREN)? }
+    f
+}
+
+priv fn Css.group(mut c: Css, kind: CssKind, close: u32, g: Grammar) -> u32 fails { CssError } {
+    c.next()
+    let p = c.add(kind, Span { off: 0, len: 0 })
+    c.sequence(p, g)?
+    if !c.eof { c.eat(close)? }
+    p
+}
+
+/// Reads one part of a value or prelude; `NIL` when none starts here.
+priv fn Css.value_part(mut c: Css, g: Grammar) -> u32 fails { CssError } {
+    match c.kind {
+        4 => {
+            let s = Span { off: c.start + 1, len: c.end - c.start - 1 }
+            c.next()
+            c.add(.Hash, s)
+        }
+        18 => c.leaf(.Operator)
+        21 => c.group(.Parentheses, T_R_PAREN, g)?
+        19 => c.group(.Brackets, T_R_SQUARE, g)?
+        5 => {
+            let t = c.string_text()?
+            c.add(.String, t)
+        }
+        12 => c.dimension()
+        11 => {
+            let s = Span { off: c.start, len: c.end - c.start - 1 }
+            c.next()
+            c.add(.Percentage, s)
+        }
+        10 => c.leaf(.Number)
+        2 => if c.token_is(b"url(") { c.url()? } else { c.function(g)? }
+        7 => c.url()?
+        1 => {
+            let b = c.byte(c.start)
+            if (b == 'u' || b == 'U') && c.byte(c.start + 1) == '+' { c.unicode_range()? } else { c.leaf(.Identifier) }
+        }
+        9 => {
+            let b = c.byte(c.start)
+            if b == '/' || b == '*' || b == '+' || b == '-' { return c.leaf(.Operator) }
+            if b == '#' { fail CssError {} }
+            NIL
+        }
+        _ => NIL
+    }
+}
+
+priv fn Css.dimension(mut c: Css) -> u32 {
+    let e = skip_css_number(c.src, c.start.to_u64(), c.end.to_u64()).to_u32()
+    let i = c.add(.Dimension, Span { off: c.start, len: e - c.start })
+    c.nodes[i.to_u64()].more = Span { off: e, len: c.end - e }
+    c.next()
+    i
+}
+
+priv fn Css.sequence(mut c: Css, list: u32, g: Grammar) fails { CssError } {
+    let space = false
+    while !c.eof {
+        if c.kind == T_COMMENT {
+            c.next()
+            continue
+        }
+        if c.kind == T_SPACE {
+            space = true
+            c.next()
+            continue
+        }
+        let i = if g == .Selector { c.selector_part()? } else { c.value_part(g)? }
+        if i == NIL { break }
+        if space { c.note_space(list, i, g) }
+        space = false
+        c.append(list, i)
+    }
+    if space { c.note_space(list, NIL, g) }
+}
+
+priv fn Css.is_sign(c: Css, i: u32) -> bool {
+    if i == NIL { return false }
+    let n = c.node(i)
+    if n.kind != .Operator || (n.flag & 2) != 0 { return false }
+    let b = c.byte(n.text.off + n.text.len - 1)
+    b == '+' || b == '-'
+}
+
+/// Notes the white space between the last part of `list` and `next`.
+priv fn Css.note_space(mut c: Css, list: u32, next: u32, g: Grammar) {
+    let last = c.node(list).last
+    if g == .Value {
+        if c.is_sign(next) { c.nodes[next.to_u64()].flag |= 1 }
+        if c.is_sign(last) { c.nodes[last.to_u64()].flag |= 2 }
+    } else if g == .Selector && last != NIL && next != NIL && c.node(last).kind != .Combinator && c.node(next).kind != .Combinator {
+        let s = c.add_text(b" ")
+        let k = c.add(.Combinator, s)
+        c.append(list, k)
+    }
+}
+
+priv fn Css.selector_part(mut c: Css) -> u32 fails { CssError } {
+    match c.kind {
+        19 => c.attribute_selector()?
+        4 => c.id_selector()
+        16 => c.pseudo()?
+        1 => c.type_selector()?
+        10 => fail CssError {}
+        11 => {
+            let s = Span { off: c.start, len: c.end - c.start - 1 }
+            c.next()
+            c.add(.Percentage, s)
+        }
+        12 => {
+            if c.byte(c.start) == '.' { fail CssError {} }
+            NIL
+        }
+        9 => {
+            let b = c.byte(c.start)
+            if b == '+' || b == '>' || b == '~' { return c.leaf(.Combinator) }
+            if b == '/' {
+                let s = c.start
+                c.next()
+                if c.kind != T_IDENT || !c.token_is(b"deep") { fail CssError {} }
+                c.next()
+                c.eat_delim('/')?
+                let t = c.since(s)
+                return c.add(.Combinator, t)
+            }
+            if b == '.' {
+                c.next()
+                let s = c.take(T_IDENT)?
+                return c.add(.ClassSelector, s)
+            }
+            if b == '*' || b == '|' { return c.type_selector()? }
+            if b == '#' { fail CssError {} }
+            if b == '&' && c.modern { return c.leaf(.Nesting) }
+            NIL
+        }
+        _ => NIL
+    }
+}
+
+priv fn Css.id_selector(mut c: Css) -> u32 {
+    let s = Span { off: c.start + 1, len: c.end - c.start - 1 }
+    c.next()
+    c.add(.IdSelector, s)
+}
+
+priv fn Css.type_selector(mut c: Css) -> u32 fails { CssError } {
+    let start = c.start
+    if c.is_delim('|') {
+        c.next()
+        c.ident_or_star()?
+    } else {
+        c.ident_or_star()?
+        if c.is_delim('|') {
+            c.next()
+            c.ident_or_star()?
+        }
+    }
+    let s = c.since(start)
+    c.add(.TypeSelector, s)
+}
+
+priv fn Css.ident_or_star(mut c: Css) fails { CssError } {
+    if c.kind != T_IDENT && !c.is_delim('*') { fail CssError {} }
+    c.next()
+}
+
+priv fn Css.attribute_selector(mut c: Css) -> u32 fails { CssError } {
+    c.next()
+    c.skip_space()
+    if c.eof { fail CssError {} }
+    let start = c.start
+    let star = c.is_delim('*')
+    if star { c.next() } else if !c.is_delim('|') { c.eat(T_IDENT)? }
+    if c.is_delim('|') {
+        if c.byte(c.start + 1) != '=' {
+            c.next()
+            c.eat(T_IDENT)?
+        } else if star {
+            fail CssError {}
+        }
+    } else if star {
+        fail CssError {}
+    }
+    let name = c.since(start)
+    let n = c.add(.AttributeSelector, name)
+    c.skip_space()
+    if c.kind != T_R_SQUARE {
+        if c.kind != T_IDENT {
+            let s = c.start
+            let b = c.byte(s)
+            if b != '=' && b != '~' && b != '^' && b != '$' && b != '*' && b != '|' { fail CssError {} }
+            c.next()
+            if b != '=' { c.eat_delim('=')? }
+            c.nodes[n.to_u64()].more = c.since(s)
+            c.skip_space()
+            let v = if c.kind == T_STRING {
+                let t = c.string_text()?
+                c.add(.String, t)
+            } else {
+                c.identifier()?
+            }
+            c.nodes[n.to_u64()].a = v
+            c.skip_space()
+        }
+        if c.kind == T_IDENT {
+            let f = c.identifier()?
+            c.nodes[n.to_u64()].b = f
+            c.skip_space()
+        }
+    }
+    c.eat(T_R_SQUARE)?
+    n
+}
+
+@derive(Copy, Eq)
+enum PseudoArgs { Text, Selectors, One, Nth, Ident, Languages }
+
+priv fn pseudo_args(name: [u8], modern: bool) -> PseudoArgs {
+    if eq_ignore_case(name, b"not") || eq_ignore_case(name, b"is") || eq_ignore_case(name, b"has") || eq_ignore_case(name, b"where") || eq_ignore_case(name, b"matches") || eq_ignore_case(name, b"-moz-any") || eq_ignore_case(name, b"-webkit-any") { return .Selectors }
+    if eq_ignore_case(name, b"nth-child") || eq_ignore_case(name, b"nth-last-child") || eq_ignore_case(name, b"nth-of-type") || eq_ignore_case(name, b"nth-last-of-type") { return .Nth }
+    if eq_ignore_case(name, b"slotted") || (modern && (eq_ignore_case(name, b"host") || eq_ignore_case(name, b"host-context"))) { return .One }
+    if eq_ignore_case(name, b"lang") { return if modern { .Languages } else { .Ident } }
+    if eq_ignore_case(name, b"dir") { .Ident } else { .Text }
+}
+
+priv fn Css.pseudo(mut c: Css) -> u32 fails { CssError } {
+    c.next()
+    let kind: CssKind = .PseudoClass
+    if c.kind == T_COLON {
+        c.next()
+        kind = .PseudoElement
+    }
+    if c.kind != T_FUNCTION {
+        let s = c.take(T_IDENT)?
+        return c.add(kind, s)
+    }
+    let name = Span { off: c.start, len: c.end - c.start - 1 }
+    c.next()
+    let p = c.add(kind, name)
+    c.nodes[p.to_u64()].parens = true
+    if c.modern && c.peek_solid(0) == T_R_PAREN {
+        c.skip_space()
+        c.next()
+        return p
+    }
+    let args = pseudo_args(c.text(name), c.modern)
+    if args == .Text {
+        let r = c.raw(c.index, .Balance, false)
+        c.append(p, r)
+        c.eat(T_R_PAREN)?
+        return p
+    }
+    c.skip_space()
+    match args {
+        .Selectors => {
+            let l = c.selector_list()?
+            c.append(p, l)
+        }
+        .One => {
+            let l = c.selector()?
+            c.append(p, l)
+        }
+        .Nth => {
+            let l = c.nth()?
+            c.append(p, l)
+        }
+        .Ident => {
+            let l = c.identifier()?
+            c.append(p, l)
+        }
+        .Languages => {
+            while !c.eof && c.kind != T_R_PAREN {
+                let l = if c.kind == T_STRING {
+                    let t = c.string_text()?
+                    c.add(.String, t)
+                } else if c.kind == T_COMMA {
+                    c.leaf(.Operator)
+                } else {
+                    c.identifier()?
+                }
+                c.append(p, l)
+                c.skip_space()
+            }
+        }
+        .Text => {}
+    }
+    c.skip_space()
+    c.eat(T_R_PAREN)?
+    p
+}
+
+/// Checks that the token's text from `offset` on is an integer.
+priv fn Css.check_integer(c: Css, offset: u32, no_sign: bool) fails { CssError } {
+    let p = c.start + offset
+    if c.byte(p) == '+' || c.byte(p) == '-' {
+        if no_sign { fail CssError {} }
+        p += 1
+    }
+    while p < c.end {
+        if !is_digit(c.byte(p)) { fail CssError {} }
+        p += 1
+    }
+}
+
+priv fn Css.check_byte(c: Css, offset: u32, want: u8) fails { CssError } {
+    let b = c.byte(c.start + offset)
+    if b != want && !(want == 'n' && b == 'N') { fail CssError {} }
+}
+
+/// `sign` followed by the integer that must come next.
+priv fn Css.signed_integer(mut c: Css, minus: bool) -> Span fails { CssError } {
+    c.skip_space()
+    c.check_integer(0, true)?
+    let s = c.take(T_NUMBER)?
+    if !minus { return s }
+    let t = c.add_text(b"-")
+    for i in 0..s.len {
+        let b = c.byte(s.off + i)
+        c.src.push_byte(b)
+    };
+    Span { off: t.off, len: s.len + 1 }
+}
+
+/// The `b` of `an+b` when it stands apart from the `n`.
+priv fn Css.loose_b(mut c: Css) -> Span fails { CssError } {
+    let k: u32 = 0
+    while c.peek(k) == T_SPACE || c.peek(k) == T_COMMENT { k += 1 }
+    if c.peek(k) != T_NUMBER {
+        let minus = c.delim_ahead('-', k)
+        if !minus && !c.delim_ahead('+', k) { return NO_SPAN }
+        c.seek(c.index + k + 1)
+        return c.signed_integer(minus)?
+    }
+    if k > 0 { c.seek(c.index + k) }
+    if c.byte(c.start) != '+' && c.byte(c.start) != '-' { fail CssError {} }
+    c.check_integer(0, false)?
+    c.take(T_NUMBER)?
+}
+
+/// What follows the `n` at `at` within the current token.
+priv fn Css.after_n(mut c: Css, at: u32) -> Span fails { CssError } {
+    c.check_byte(at, 'n')?
+    let len = c.end - c.start
+    if len == at + 1 {
+        c.next()
+        return c.loose_b()?
+    }
+    c.check_byte(at + 1, '-')?
+    if len == at + 2 {
+        c.next()
+        return c.signed_integer(true)?
+    }
+    c.check_integer(at + 2, true)?
+    let s = Span { off: c.start + at + 1, len: c.end - c.start - at - 1 }
+    c.next()
+    s
+}
+
+priv fn Css.an_plus_b(mut c: Css) -> u32 fails { CssError } {
+    let a = NO_SPAN
+    let b = NO_SPAN
+    if c.kind == T_NUMBER {
+        c.check_integer(0, false)?
+        b = c.take(T_NUMBER)?
+    } else if c.kind == T_IDENT && c.byte(c.start) == '-' {
+        a = c.add_text(b"-1")
+        b = c.after_n(1)?
+    } else if c.kind == T_IDENT || (c.is_delim('+') && c.peek(1) == T_IDENT) {
+        a = c.add_text(b"1")
+        if c.is_delim('+') { c.next() }
+        b = c.after_n(0)?
+    } else if c.kind == T_DIMENSION {
+        let i: u32 = if c.byte(c.start) == '+' || c.byte(c.start) == '-' { 1 } else { 0 }
+        let from = i
+        while is_digit(c.byte(c.start + i)) { i += 1 }
+        if i == from { fail CssError {} }
+        a = Span { off: c.start, len: i }
+        b = c.after_n(i)?
+    } else {
+        fail CssError {}
+    }
+    if a.off != NO_SPAN.off && c.byte(a.off) == '+' { a = Span { off: a.off + 1, len: a.len - 1 } }
+    if b.off != NO_SPAN.off && c.byte(b.off) == '+' { b = Span { off: b.off + 1, len: b.len - 1 } }
+    let i = c.add(.AnPlusB, a)
+    c.nodes[i.to_u64()].more = b
+    i
+}
+
+priv fn Css.nth(mut c: Css) -> u32 fails { CssError } {
+    c.skip_space()
+    let v = if c.kind != T_EOF && (c.token_is(b"odd") || c.token_is(b"even")) { c.identifier()? } else { c.an_plus_b()? }
+    let n = c.add(.Nth, Span { off: 0, len: 0 })
+    c.nodes[n.to_u64()].a = v
+    c.skip_space()
+    if c.kind != T_EOF && c.token_is(b"of") {
+        c.next()
+        let l = c.selector_list()?
+        c.nodes[n.to_u64()].b = l
+    }
+    n
+}
+
+priv fn Css.selector(mut c: Css) -> u32 fails { CssError } {
+    let s = c.add(.Selector, Span { off: 0, len: 0 })
+    c.sequence(s, .Selector)?
+    if c.node(s).first == NIL { fail CssError {} }
+    s
+}
+
+pub fn Css.selector_list(mut c: Css) -> u32 fails { CssError } {
+    let l = c.add(.SelectorList, Span { off: 0, len: 0 })
+    while !c.eof {
+        let s = c.selector()?
+        c.append(l, s)
+        if c.kind != T_COMMA { break }
+        c.next()
+    }
+    l
+}
+
+priv fn Css.value(mut c: Css) -> u32 fails { CssError } {
+    let first = c.index
+    let v = c.add(.Value, Span { off: 0, len: 0 })
+    c.sequence(v, .Value)?
+    if !c.eof && c.kind != T_SEMICOLON && !c.is_delim('!') && !c.at_edge(first) { fail CssError {} }
+    v
+}
+
+priv fn Css.declaration(mut c: Css) -> u32 fails { CssError } {
+    let first = c.index
+    let start = c.start
+    if c.kind == T_DELIM {
+        let b = c.byte(c.start)
+        if b == '*' || b == '$' || b == '+' || b == '#' || b == '&' {
+            c.next()
+        } else if b == '/' {
+            c.next()
+            if c.is_delim('/') { c.next() }
+        }
+    }
+    if c.kind == T_HASH { c.next() } else { c.eat(T_IDENT)? }
+    let name = c.since(start)
+    let custom = name.len >= 2 && c.byte(start) == '-' && c.byte(start + 1) == '-'
+    c.skip_space()
+    c.eat(T_COLON)?
+    if !custom { c.skip_space() }
+    let from = c.index
+    let v = if custom {
+        c.raw(from, .BangOrSemicolon, false)
+    } else if c.values {
+        try { c.value()? } catch { CssError {} => c.raw(from, .BangOrSemicolon, true) }
+    } else {
+        c.raw(from, .BangOrSemicolon, true)
+    }
+    let d = c.add(.Declaration, name)
+    c.nodes[d.to_u64()].a = v
+    if c.is_delim('!') {
+        c.next()
+        c.skip_space()
+        let w = c.take(T_IDENT)?
+        c.nodes[d.to_u64()].flag = if std.bytes.eq(c.text(w), b"important") { 1 } else { 2 }
+        c.nodes[d.to_u64()].more = w
+        c.skip_space()
+    }
+    if !c.eof && c.kind != T_SEMICOLON && !c.at_edge(first) { fail CssError {} }
+    d
+}
+
+priv fn Css.declaration_list(mut c: Css) -> u32 {
+    let l = c.add(.DeclarationList, Span { off: 0, len: 0 })
+    while !c.eof {
+        if c.kind == T_SPACE || c.kind == T_COMMENT || c.kind == T_SEMICOLON {
+            c.next()
+            continue
+        }
+        let first = c.index
+        let d = try {
+            if c.modern && c.kind == T_AT_KEYWORD {
+                c.at_rule(true)?
+            } else if c.modern && c.is_delim('&') {
+                c.rule()?
+            } else {
+                c.declaration()?
+            }
+        } catch {
+            CssError {} => c.raw(first, .SemicolonIncluded, true)
+        }
+        c.append(l, d)
+    }
+    l
+}
+
+priv fn Css.block(mut c: Css, declarations: bool) -> u32 fails { CssError } {
+    c.eat(T_L_CURLY)?
+    let l = c.add(.Block, Span { off: 0, len: 0 })
+    while !c.eof && c.kind != T_R_CURLY {
+        if c.kind == T_SPACE || c.kind == T_COMMENT {
+            c.next()
+            continue
+        }
+        let first = c.index
+        let d = if c.kind == T_AT_KEYWORD {
+            try { c.at_rule(declarations && c.modern)? } catch { CssError {} => c.raw(first, .Balance, true) }
+        } else if !declarations || (c.modern && c.is_delim('&')) {
+            try { c.rule()? } catch { CssError {} => c.raw(first, .Balance, true) }
+        } else if c.kind == T_SEMICOLON {
+            c.raw(first, .SemicolonIncluded, true)
+        } else {
+            let v = try { c.declaration()? } catch { CssError {} => c.raw(first, .SemicolonIncluded, true) }
+            if c.kind == T_SEMICOLON { c.next() }
+            v
+        }
+        c.append(l, d)
+    }
+    if !c.eof { c.eat(T_R_CURLY)? }
+    l
+}
+
+priv fn Css.rule_prelude(mut c: Css) -> u32 fails { CssError } {
+    let l = c.selector_list()?
+    if !c.eof && c.kind != T_L_CURLY { fail CssError {} }
+    l
+}
+
+priv fn Css.rule(mut c: Css) -> u32 fails { CssError } {
+    let first = c.index
+    let p = try { c.rule_prelude()? } catch { CssError {} => c.raw(first, .Curly, true) }
+    let b = c.block(true)?
+    let r = c.add(.Rule, Span { off: 0, len: 0 })
+    c.nodes[r.to_u64()].a = p
+    c.nodes[r.to_u64()].b = b
+    r
+}
+
+priv fn Css.ratio(mut c: Css) -> u32 fails { CssError } {
+    let a = c.ratio_term()?
+    c.skip_space()
+    c.eat_delim('/')?
+    c.skip_space()
+    let b = c.ratio_term()?
+    let r = c.add(.Ratio, a)
+    c.nodes[r.to_u64()].more = b
+    r
+}
+
+priv fn Css.ratio_term(mut c: Css) -> Span fails { CssError } {
+    let s = c.take(T_NUMBER)?
+    if c.modern { return s }
+    let zero = true
+    for i in 0..s.len {
+        let b = c.byte(s.off + i)
+        if !is_digit(b) && b != '.' { fail CssError {} }
+        if b != '0' && b != '.' { zero = false }
+    }
+    if zero { fail CssError {} }
+    s
+}
+
+priv fn Css.media_feature(mut c: Css) -> u32 fails { CssError } {
+    c.eat(T_L_PAREN)?
+    c.skip_space()
+    let name = c.take(T_IDENT)?
+    let f = c.add(.MediaFeature, name)
+    c.skip_space()
+    if c.kind != T_R_PAREN {
+        c.eat(T_COLON)?
+        c.skip_space()
+        let v = match c.kind {
+            10 => if c.peek_solid(1) == T_DELIM { c.ratio()? } else { c.leaf(.Number) }
+            12 => c.dimension()
+            1 => c.leaf(.Identifier)
+            _ => fail CssError {}
+        }
+        c.nodes[f.to_u64()].a = v
+        c.skip_space()
+    }
+    if !(c.modern && c.eof) { c.eat(T_R_PAREN)? }
+    f
+}
+
+priv fn Css.media_query(mut c: Css) -> u32 fails { CssError } {
+    let q = c.add(.MediaQuery, Span { off: 0, len: 0 })
+    let any = false
+    loop {
+        c.skip_space()
+        let v = if c.kind == T_IDENT { c.leaf(.Identifier) } else if c.kind == T_L_PAREN { c.media_feature()? } else { break }
+        any = true
+        c.append(q, v)
+        if c.eof { break }
+    }
+    if !any && !c.modern { fail CssError {} }
+    if c.modern {
+        // Version 3 lower-cases what it knows and rejects what it does not.
+        if c.kind != T_COMMA && c.kind != T_L_CURLY && c.kind != T_SEMICOLON && !c.eof { fail CssError {} }
+        let f = c.node(q).first
+        if f != NIL && c.node(f).kind == .Identifier {
+            let t = c.node(f).text
+            if eq_ignore_case(c.text(t), b"only") { c.nodes[f.to_u64()].text = c.add_text(b"only") }
+            if eq_ignore_case(c.text(t), b"not") { c.nodes[f.to_u64()].text = c.add_text(b"not") }
+        }
+    }
+    q
+}
+
+priv fn Css.media_list(mut c: Css) -> u32 fails { CssError } {
+    let l = c.add(.MediaQueryList, Span { off: 0, len: 0 })
+    c.skip_space()
+    while !c.eof {
+        let q = c.media_query()?
+        c.append(l, q)
+        if c.kind != T_COMMA { break }
+        // Version 3 gives up on a space before the comma.
+        if c.modern && css_space(c.byte(c.start - 1)) { fail CssError {} }
+        c.next()
+    }
+    l
+}
+
+/// The conditions of `@supports`, as version 2 reads them.
+priv fn Css.supports(mut c: Css, list: u32) fails { CssError } {
+    loop {
+        c.skip_space()
+        if c.eof { return }
+        if c.kind == T_IDENT {
+            let v = c.leaf(.Identifier)
+            c.append(list, v)
+        } else if c.kind == T_FUNCTION {
+            let f = c.add(.Function, Span { off: c.start, len: c.end - c.start - 1 })
+            c.nodes[f.to_u64()].parens = true
+            c.next()
+            let r = c.raw(c.index, .Balance, false)
+            c.append(f, r)
+            if !c.eof { c.eat(T_R_PAREN)? }
+            c.append(list, f)
+        } else if c.kind == T_L_PAREN {
+            c.next()
+            let p = c.add(.Parentheses, Span { off: 0, len: 0 })
+            c.skip_space()
+            if c.kind == T_IDENT && c.peek_solid(1) == T_COLON {
+                let d = c.declaration()?
+                c.append(p, d)
+            } else {
+                c.supports(p)?
+            }
+            if !c.eof { c.eat(T_R_PAREN)? }
+            c.append(list, p)
+        } else {
+            return
+        }
+    }
+}
+
+/// Does the condition ahead call a function outside a declaration, such as `selector()`?
+priv fn Css.supports_has_function(c: Css) -> bool {
+    let k: u32 = 0
+    let value = false
+    loop {
+        let t = c.peek(k)
+        if t == T_EOF || t == T_L_CURLY || t == T_SEMICOLON { return false }
+        if t == T_COLON { value = true }
+        if t == T_R_PAREN { value = false }
+        if t == T_FUNCTION && !value { return true }
+        k += 1
+    }
+}
+
+priv fn Css.at_prelude(mut c: Css, name: [u8]) -> u32 fails { CssError } {
+    let p = c.add(.AtrulePrelude, Span { off: 0, len: 0 })
+    c.skip_space()
+    if eq_ignore_case(name, b"media") {
+        let l = c.media_list()?
+        c.append(p, l)
+    } else if eq_ignore_case(name, b"page") {
+        let l = c.selector_list()?
+        c.append(p, l)
+    } else if eq_ignore_case(name, b"import") {
+        let u = if c.kind == T_STRING {
+            let t = c.string_text()?
+            c.add(.String, t)
+        } else {
+            c.url()?
+        }
+        c.append(p, u)
+        let t = c.peek_solid(0)
+        if t == T_IDENT || t == T_L_PAREN {
+            let l = c.media_list()?
+            c.append(p, l)
+        }
+    } else if eq_ignore_case(name, b"supports") {
+        // Version 3 has a grammar of its own here, which agrees on plain declarations; the text of
+        // the rest is kept.
+        if c.modern && c.supports_has_function() { fail CssError {} }
+        c.supports(p)?
+        if c.node(p).first == NIL { fail CssError {} }
+    } else if c.modern && (eq_ignore_case(name, b"container") || eq_ignore_case(name, b"layer") || eq_ignore_case(name, b"scope")) {
+        fail CssError {}
+    } else {
+        c.sequence(p, .Plain)?
+    }
+    c.skip_space()
+    if !c.eof && c.kind != T_L_CURLY && c.kind != T_SEMICOLON { fail CssError {} }
+    p
+}
+
+/// Do declarations fill the block ahead, rather than rules?
+priv fn Css.block_has_declarations(c: Css) -> bool {
+    let k: u32 = 1
+    loop {
+        let t = c.peek(k)
+        if t == T_R_CURLY { return true }
+        if t == T_L_CURLY || t == T_AT_KEYWORD || t == T_EOF { return false }
+        k += 1
+    }
+}
+
+priv fn Css.at_rule(mut c: Css, nested: bool) -> u32 fails { CssError } {
+    let start = c.start
+    c.eat(T_AT_KEYWORD)?
+    let name = Span { off: start + 1, len: c.start - start - 1 }
+    let r = c.add(.Atrule, name)
+    let word = std.bytes.Bytes.new()
+    word.push_bytes(c.text(name))
+    c.skip_space()
+    if !c.eof && c.kind != T_L_CURLY && c.kind != T_SEMICOLON {
+        let first = c.index
+        let p = try { c.at_prelude(word)? } catch { CssError {} => c.raw(first, .CurlyOrSemicolon, true) }
+        c.nodes[r.to_u64()].a = p
+        c.skip_space()
+    }
+    if c.kind == T_SEMICOLON {
+        c.next()
+    } else if c.kind == T_L_CURLY {
+        let w: [u8] = word
+        let declarations = if eq_ignore_case(w, b"media") || eq_ignore_case(w, b"supports") || eq_ignore_case(w, b"container") || eq_ignore_case(w, b"scope") || eq_ignore_case(w, b"starting-style") {
+            nested
+        } else if eq_ignore_case(w, b"font-face") || eq_ignore_case(w, b"page") || (c.modern && eq_ignore_case(w, b"nest")) {
+            true
+        } else if c.modern && eq_ignore_case(w, b"layer") {
+            false
+        } else {
+            c.block_has_declarations()
+        }
+        let b = c.block(declarations)?
+        c.nodes[r.to_u64()].b = b
+    }
+    r
+}
+
+priv fn Css.style_sheet(mut c: Css) -> u32 {
+    let l = c.add(.StyleSheet, Span { off: 0, len: 0 })
+    while !c.eof {
+        let first = c.index
+        let v = match c.kind {
+            13 => {
+                c.next()
+                continue
+            }
+            25 => {
+                if c.byte(c.start + 2) != '!' {
+                    c.next()
+                    continue
+                }
+                let to = c.end
+                if c.end - c.start >= 4 && c.byte(c.end - 1) == '/' && c.byte(c.end - 2) == '*' { to -= 2 }
+                let s = Span { off: c.start + 2, len: to - c.start - 2 }
+                c.next()
+                c.add(.Comment, s)
+            }
+            14 => c.leaf(.Cdo)
+            15 => c.leaf(.Cdc)
+            3 => try { c.at_rule(false)? } catch { CssError {} => c.raw(first, .Balance, false) }
+            _ => try { c.rule()? } catch { CssError {} => c.raw(first, .Balance, false) }
+        }
+        c.append(l, v)
+    }
+    l
+}
+
+/// Parses a style sheet and returns its root.
+pub fn Css.parse_sheet(mut c: Css, s: [u8]) -> u32 {
+    let from = c.src.len()
+    c.src.push_bytes(s)
+    c.load(from)
+    c.style_sheet()
+}
+
+/// Parses the text of a `style` attribute.
+pub fn Css.parse_style(mut c: Css, s: [u8]) -> u32 {
+    let from = c.src.len()
+    c.src.push_bytes(s)
+    c.load(from)
+    c.declaration_list()
+}
+
+// ---- writer ------------------------------------------------------------------------------------
+
+const NONE: [u8; 0] = []
+
+priv fn put_children(c: Css, mut o: CssOut, i: u32) {
+    let k = c.node(i).first
+    while k != NIL {
+        put_css(c, mut o, k)
+        k = c.node(k).next
+    }
+}
+
+priv fn put_list(c: Css, mut o: CssOut, i: u32) {
+    let k = c.node(i).first
+    while k != NIL {
+        put_css(c, mut o, k)
+        k = c.node(k).next
+        if k != NIL { put_token(mut o, T_COMMA, b",", NONE) }
+    }
+}
+
+priv fn put_declarations(c: Css, mut o: CssOut, i: u32) {
+    let k = c.node(i).first
+    while k != NIL {
+        put_css(c, mut o, k)
+        let ended = c.node(k).kind == .Declaration
+        k = c.node(k).next
+        if ended && k != NIL { put_token(mut o, T_SEMICOLON, b";", NONE) }
+    }
+}
+
+/// Writes a string with the quotes that make it shorter, or plain double quotes for css-tree.
+priv fn quoted(s: [u8], modern: bool, mut out: std.bytes.Bytes) {
+    if modern {
+        encode_css_string(s, '"', mut out)
+        return
+    }
+    let double: u64 = 0
+    let single: u64 = 0
+    for b in s {
+        if b == '"' { double += 1 }
+        if b == '\'' { single += 1 }
+    }
+    encode_css_string(s, if single < double { '\'' } else { '"' }, mut out)
+}
+
+priv fn put_url(s: [u8], mut o: CssOut) {
+    let url = std.bytes.Bytes.new()
+    encode_css_url(s, mut url)
+    if !o.modern {
+        let q = std.bytes.Bytes.new()
+        quoted(s, false, mut q)
+        if url.len() > q.len() + 5 {
+            url.clear()
+            url.push_str("url(")
+            url.push_bytes(q)
+            url.push_byte(')')
+        }
+    }
+    put_token(mut o, T_URL, url, NONE)
+}
+
+priv fn put_an_plus_b(c: Css, mut o: CssOut, n: CssNode) {
+    let t = std.bytes.Bytes.new()
+    if n.text.off != NO_SPAN.off {
+        let a = c.text(n.text)
+        if std.bytes.eq(a, b"-1") { t.push_byte('-') } else if !std.bytes.eq(a, b"1") { t.push_bytes(a) }
+        t.push_byte('n')
+        if n.more.off != NO_SPAN.off {
+            if c.byte(n.more.off) != '-' { t.push_byte('+') }
+            t.push_bytes(c.text(n.more))
+        }
+    } else {
+        t.push_bytes(c.text(n.more))
+    }
+    put_raw(mut o, t)
+}
+
+/// Writes the node `i` after what `o` holds.
+pub fn put_css(c: Css, mut o: CssOut, i: u32) {
+    let n = c.node(i)
+    match n.kind {
+        .StyleSheet => put_children(c, mut o, i)
+        .Atrule => {
+            put_token(mut o, T_AT_KEYWORD, b"@", c.text(n.text))
+            if n.a != NIL { put_css(c, mut o, n.a) }
+            if n.b != NIL { put_css(c, mut o, n.b) } else { put_token(mut o, T_SEMICOLON, b";", NONE) }
+        }
+        .Rule => {
+            put_css(c, mut o, n.a)
+            put_css(c, mut o, n.b)
+        }
+        .SelectorList => put_list(c, mut o, i)
+        .MediaQueryList => put_list(c, mut o, i)
+        .Block => {
+            put_token(mut o, T_L_CURLY, b"{", NONE)
+            put_declarations(c, mut o, i)
+            put_token(mut o, T_R_CURLY, b"}", NONE)
+        }
+        .DeclarationList => put_declarations(c, mut o, i)
+        .Declaration => {
+            put_token(mut o, T_IDENT, c.text(n.text), NONE)
+            put_token(mut o, T_COLON, b":", NONE)
+            put_css(c, mut o, n.a)
+            if n.flag != 0 {
+                put_token(mut o, T_DELIM, b"!", NONE)
+                if n.flag == 1 { put_token(mut o, T_IDENT, b"important", NONE) } else { put_token(mut o, T_IDENT, c.text(n.more), NONE) }
+            }
+        }
+        .AtrulePrelude => put_children(c, mut o, i)
+        .Selector => put_children(c, mut o, i)
+        .Value => put_children(c, mut o, i)
+        .MediaQuery => put_children(c, mut o, i)
+        .Raw => put_raw(mut o, c.text(n.text))
+        .Comment => {
+            let t = std.bytes.Bytes.new()
+            t.push_str("/*")
+            t.push_bytes(c.text(n.text))
+            t.push_str("*/")
+            put_token(mut o, T_COMMENT, t, NONE)
+        }
+        .Cdo => put_token(mut o, T_CDO, b"<!--", NONE)
+        .Cdc => put_token(mut o, T_CDC, b"-->", NONE)
+        .TypeSelector => put_raw(mut o, c.text(n.text))
+        .Combinator => put_raw(mut o, c.text(n.text))
+        .UnicodeRange => put_raw(mut o, c.text(n.text))
+        .IdSelector => put_token(mut o, T_DELIM, b"#", c.text(n.text))
+        .ClassSelector => {
+            put_token(mut o, T_DELIM, b".", NONE)
+            put_token(mut o, T_IDENT, c.text(n.text), NONE)
+        }
+        .AttributeSelector => {
+            put_token(mut o, T_DELIM, b"[", NONE)
+            put_token(mut o, T_IDENT, c.text(n.text), NONE)
+            if n.a != NIL {
+                put_raw(mut o, c.text(n.more))
+                put_css(c, mut o, n.a)
+            }
+            if n.b != NIL { put_css(c, mut o, n.b) }
+            put_token(mut o, T_DELIM, b"]", NONE)
+        }
+        .PseudoClass => put_pseudo(c, mut o, i)
+        .PseudoElement => {
+            put_token(mut o, T_COLON, b":", NONE)
+            put_pseudo(c, mut o, i)
+        }
+        .Nesting => put_token(mut o, T_DELIM, b"&", NONE)
+        .Nth => {
+            put_css(c, mut o, n.a)
+            if n.b != NIL {
+                put_token(mut o, T_IDENT, b"of", NONE)
+                put_css(c, mut o, n.b)
+            }
+        }
+        .AnPlusB => put_an_plus_b(c, mut o, n)
+        .Identifier => put_token(mut o, T_IDENT, c.text(n.text), NONE)
+        .Number => put_token(mut o, T_NUMBER, c.text(n.text), NONE)
+        .Percentage => put_token(mut o, T_PERCENTAGE, c.text(n.text), b"%")
+        .Dimension => put_token(mut o, T_DIMENSION, c.text(n.text), c.text(n.more))
+        .Hash => put_token(mut o, T_HASH, b"#", c.text(n.text))
+        .String => {
+            let t = std.bytes.Bytes.new()
+            quoted(c.text(n.text), o.modern, mut t)
+            put_token(mut o, T_STRING, t, NONE)
+        }
+        .Url => put_url(c.text(n.text), mut o)
+        .Function => {
+            let t = std.bytes.Bytes.new()
+            t.push_bytes(c.text(n.text))
+            t.push_byte('(')
+            put_token(mut o, T_FUNCTION, t, NONE)
+            put_children(c, mut o, i)
+            put_token(mut o, T_R_PAREN, b")", NONE)
+        }
+        .Parentheses => {
+            put_token(mut o, T_L_PAREN, b"(", NONE)
+            put_children(c, mut o, i)
+            put_token(mut o, T_R_PAREN, b")", NONE)
+        }
+        .Brackets => {
+            put_token(mut o, T_DELIM, b"[", NONE)
+            put_children(c, mut o, i)
+            put_token(mut o, T_DELIM, b"]", NONE)
+        }
+        .Operator => {
+            let t = std.bytes.Bytes.new()
+            if (n.flag & 1) != 0 { t.push_byte(' ') }
+            t.push_bytes(c.text(n.text))
+            if (n.flag & 2) != 0 { t.push_byte(' ') }
+            put_raw(mut o, t)
+        }
+        .MediaFeature => {
+            put_token(mut o, T_L_PAREN, b"(", NONE)
+            put_token(mut o, T_IDENT, c.text(n.text), NONE)
+            if n.a != NIL {
+                put_token(mut o, T_COLON, b":", NONE)
+                put_css(c, mut o, n.a)
+            }
+            put_token(mut o, T_R_PAREN, b")", NONE)
+        }
+        .Ratio => {
+            put_token(mut o, T_NUMBER, c.text(n.text), NONE)
+            put_token(mut o, T_DELIM, b"/", NONE)
+            put_token(mut o, T_NUMBER, c.text(n.more), NONE)
+        }
+    }
+}
+
+priv fn put_pseudo(c: Css, mut o: CssOut, i: u32) {
+    let n = c.node(i)
+    put_token(mut o, T_COLON, b":", NONE)
+    if !n.parens {
+        put_token(mut o, T_IDENT, c.text(n.text), NONE)
+        return
+    }
+    let t = std.bytes.Bytes.new()
+    t.push_bytes(c.text(n.text))
+    t.push_byte('(')
+    put_token(mut o, T_FUNCTION, t, NONE)
+    put_children(c, mut o, i)
+    put_token(mut o, T_R_PAREN, b")", NONE)
+}
+
+/// Writes `i` alone into `o`.
+pub fn write_css(c: Css, mut o: CssOut, i: u32) {
+    o.clear()
+    put_css(c, mut o, i)
+}

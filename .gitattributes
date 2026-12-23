@@ -1,0 +1,5 @@
+* text=auto eol=lf
+# Line ends matter in the fixtures.
+tests/fixtures/** -text linguist-vendored
+core/names_gen.blood linguist-generated
+bench/package-lock.json linguist-generated

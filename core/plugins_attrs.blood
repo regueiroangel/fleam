@@ -1,0 +1,268 @@
+/// Plugins that rewrite colors and drop unknown, default or useless attributes.
+namespace fleam
+
+pub enum CurrentColor { Off, All, Only(str), Like(Regex) }
+
+@derive(Copy, Eq)
+pub enum LetterCase { Keep, Lower, Upper }
+
+pub struct ConvertColors {
+    pub current_color: CurrentColor = .Off
+    pub names2hex: bool = true
+    pub rgb2hex: bool = true
+    pub convert_case: LetterCase = .Lower
+    pub shorthex: bool = true
+    pub shortname: bool = true
+}
+
+pub fn convert_colors(mut d: Doc, o: ConvertColors, mut v: std.bytes.Bytes) {
+    let key = std.bytes.Bytes.new()
+    for i in 1u32..d.nodes.len().to_u32() {
+        let n = d.node(i)
+        if n.kind != .Element || n.attr == NIL { continue }
+        let recolor = !(o.current_color is .Off) && !inside_mask(d, i)
+        let a = n.attr
+        while a != NIL {
+            let k = a.to_u64()
+            a = d.attrs[k].next
+            if (name_flags(d.attrs[k].name) & AT_COLORS) == 0 { continue }
+            v.clear()
+            v.push_bytes(d.text(d.attrs[k].value))
+            if recolor {
+                let hit = match o.current_color {
+                    .Off => false
+                    .All => !std.bytes.eq(v, b"none")
+                    .Only(s) => std.bytes.eq(v, s)
+                    .Like(re) => re.matches(v)
+                }
+                if hit {
+                    v.clear()
+                    v.push_str("currentColor")
+                }
+            }
+            if o.names2hex { swap_color(mut v, mut key, COLOR_NAMES_TEXT, COLOR_NAMES_OFFS) }
+            if o.rgb2hex { rgb_to_hex(mut v) }
+            if o.convert_case != .Keep && !std.bytes.eq(v, b"currentColor") && !includes_url_reference(v) && !includes_css_var(v) {
+                for j in 0..v.len() {
+                    let c = v.byte(j)
+                    if o.convert_case == .Lower { if c >= 'A' && c <= 'Z' { v.set(j, c + 32) } } else if c >= 'a' && c <= 'z' { v.set(j, c - 32) }
+                }
+            }
+            if o.shorthex && v.len() == 7 && v.byte(0) == '#' && v.byte(1) == v.byte(2) && v.byte(3) == v.byte(4) && v.byte(5) == v.byte(6) {
+                if hex_value(v.byte(1)) < 16 && hex_value(v.byte(3)) < 16 && hex_value(v.byte(5)) < 16 {
+                    v.set(2, v.byte(3))
+                    v.set(3, v.byte(5))
+                    v.truncate(4)
+                }
+            }
+            if o.shortname { swap_color(mut v, mut key, COLOR_SHORT_TEXT, COLOR_SHORT_OFFS) }
+            if !std.bytes.eq(v, d.text(d.attrs[k].value)) { d.attrs[k].value = d.add_text(v) }
+        }
+    }
+}
+
+priv fn inside_mask(d: Doc, i: u32) -> bool {
+    let p = i
+    while p != NIL {
+        if is_named(d, p, N_MASK) { return true }
+        p = d.node(p).parent
+    }
+    false
+}
+
+/// Replaces `v` with its partner in a table of pairs, ignoring letter case.
+priv fn swap_color(mut v: std.bytes.Bytes, mut key: std.bytes.Bytes, text: [u8], offs: [u16]) {
+    if v.len() < 3 || v.len() > 24 { return }
+    key.clear()
+    let s: [u8] = v
+    for c in s { key.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    if find_pair(text, offs, key) is .Some(r) {
+        v.clear()
+        v.push_bytes(text[r.0..r.1])
+    }
+}
+
+/// Turns `rgb(r, g, b)` into `#RRGGBB`.
+priv fn rgb_to_hex(mut v: std.bytes.Bytes) {
+    let s: [u8] = v
+    let n = s.len()
+    if !starts_with(s, b"rgb(") || s[n - 1] != ')' { return }
+    let c: [u8; 3] = [0, 0, 0]
+    let i: u64 = 4
+    while i < n && js_space_at(s, i) > 0 { i += js_space_at(s, i) }
+    for k in 0u64..3 {
+        if k > 0 {
+            let a = i
+            while i < n && js_space_at(s, i) > 0 { i += js_space_at(s, i) }
+            if i < n && s[i] == ',' {
+                i += 1
+                while i < n && js_space_at(s, i) > 0 { i += js_space_at(s, i) }
+            }
+            if i == a { return }
+        }
+        let e = i
+        while e < n && (is_digit(s[e]) || s[e] == '.' || (e == i && (s[e] == '-' || s[e] == '+'))) { e += 1 }
+        let r = scan_number(s[..e], i)
+        if r.end != e || e == i { return }
+        let x = r.value
+        i = e
+        if i < n && s[i] == '%' {
+            x = js_round(x * 2.55)
+            i += 1
+        }
+        c[k] = (if x < 0.0 { 0.0 } else if x > 255.0 { 255.0 } else { x }).to_u8()
+    }
+    while i < n && js_space_at(s, i) > 0 { i += js_space_at(s, i) }
+    if i != n - 1 { return }
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    v.clear()
+    v.push_byte('#')
+    for x in c {
+        v.push_byte(hex[(x >> 4).to_u64()])
+        v.push_byte(hex[(x & 15).to_u64()])
+    }
+}
+
+@derive(Copy)
+pub struct RemoveUnknownsAndDefaults {
+    pub unknown_content: bool = true
+    pub unknown_attrs: bool = true
+    pub default_attrs: bool = true
+    pub default_markup_declarations: bool = true
+    pub useless_overrides: bool = true
+    pub keep_data_attrs: bool = true
+    pub keep_aria_attrs: bool = true
+    pub keep_role_attr: bool = false
+}
+
+pub fn remove_unknowns_and_defaults(mut d: Doc, o: RemoveUnknownsAndDefaults) {
+    let sheet = collect_sheet(mut d)
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind == .Instruction && o.default_markup_declarations { strip_standalone(mut d, i) }
+        if n.kind != .Element || (n.name >= NAME_COUNT && index_of(d.names.text_of(n.name), ':') < d.names.text_of(n.name).len()) {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        if n.name == N_FOREIGNOBJECT {
+            i = after_subtree(d, i)
+            continue
+        }
+        let row = elem_row(n.name)
+        if o.unknown_content && n.parent != 0 {
+            let p = elem_row(d.node(n.parent).name)
+            let known = if p == NIL || !row_has_children(p) { row != NIL } else { row_allows_child(p, n.name) }
+            if !known {
+                i = drop_node(mut d, i)
+                continue
+            }
+        }
+        let has_id = has_attr(d, i, N_ID)
+        let a = n.attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if r.name == N_XMLNS || (o.keep_role_attr && r.name == N_ROLE) { continue }
+            let name = d.names.text_of(r.name)
+            if (o.keep_data_attrs && starts_with(name, b"data-")) || (o.keep_aria_attrs && starts_with(name, b"aria-")) { continue }
+            if prefix_of(name) is .Some(p) {
+                let x = name[..p.len.to_u64()]
+                if !std.bytes.eq(x, b"xml") && !std.bytes.eq(x, b"xlink") { continue }
+            }
+            let gone = o.unknown_attrs && row != NIL && !row_allows_attr(row, r.name)
+            if !gone && !has_id {
+                let is_default = o.default_attrs && row != NIL && is_default_value(row, r.name, d.text(r.value))
+                let can_override = o.useless_overrides && (name_flags(r.name) & AT_NON_INHERITABLE_GROUP) == 0
+                if is_default || can_override {
+                    let s = if n.parent == 0 { NO_STYLE } else { computed_style(d, mut sheet, n.parent, r.name) }
+                    gone = (is_default && s.kind == .Missing && !selects_by_attr(sheet, r.name)) || (can_override && s.is_static(d, d.text(r.value)))
+                }
+            }
+            if gone { d.remove_attr(i, r.name) }
+        }
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+/// Removes `standalone="no"` from an XML declaration.
+priv fn strip_standalone(mut d: Doc, i: u32) {
+    let s = d.text(d.node(i).text)
+    let n = s.len()
+    let at = std.bytes.find(s, 0, n, b"standalone")
+    if at >= n { return }
+    let e = at + 10
+    while e < n && is_ws(s[e]) { e += 1 }
+    if e >= n || s[e] != '=' { return }
+    e += 1
+    while e < n && is_ws(s[e]) { e += 1 }
+    if e + 4 > n || (s[e] != '"' && s[e] != '\'') || s[e + 1] != 'n' || s[e + 2] != 'o' || s[e + 3] != s[e] { return }
+    while at > 0 && is_ws(s[at - 1]) { at -= 1 }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(s[..at])
+    out.push_bytes(s[e + 4..])
+    let t = d.add_text(out)
+    d.nodes[i.to_u64()].text = t
+}
+
+@derive(Copy)
+pub struct RemoveUselessStrokeAndFill {
+    pub stroke: bool = true
+    pub fill: bool = true
+    pub remove_none: bool = false
+}
+
+pub fn remove_useless_stroke_and_fill(mut d: Doc, o: RemoveUselessStrokeAndFill) {
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if d.node(i).kind == .Element && (d.node(i).name == N_STYLE || has_scripts(d, i)) { return }
+        i = next_in_tree(d, i, 0)
+    }
+    let none = d.add_text(b"none")
+    let sheet = collect_sheet(mut d)
+    i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind == .Element && has_attr(d, i, N_ID) {
+            i = after_subtree(d, i)
+            continue
+        }
+        if n.kind != .Element || (name_flags(n.name) & EL_SHAPE) == 0 {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        let stroke = computed_style(d, mut sheet, i, N_STROKE)
+        let fill = computed_style(d, mut sheet, i, N_FILL)
+        let fill_opacity = computed_style(d, mut sheet, i, N_FILL_OPACITY)
+        if o.stroke {
+            let no_width = computed_style(d, mut sheet, i, N_STROKE_WIDTH).is_static(d, b"0")
+            if stroke.kind == .Missing || stroke.is_static(d, b"none") || no_width || computed_style(d, mut sheet, i, N_STROKE_OPACITY).is_static(d, b"0") {
+                if no_width || computed_style(d, mut sheet, i, N_MARKER_END).kind == .Missing {
+                    remove_attrs_starting(mut d, i, b"stroke")
+                    if n.parent != 0 {
+                        let p = computed_style(d, mut sheet, n.parent, N_STROKE)
+                        if p.kind == .Static && !p.is_static(d, b"none") { d.set_attr(i, N_STROKE, none) }
+                    }
+                }
+            }
+        }
+        if o.fill && (fill.is_static(d, b"none") || fill_opacity.is_static(d, b"0")) {
+            remove_attrs_starting(mut d, i, b"fill-")
+            if fill.kind == .Missing || (fill.kind == .Static && !fill.is_static(d, b"none")) { d.set_attr(i, N_FILL, none) }
+        }
+        if o.remove_none && (stroke.kind == .Missing || attr_is(d, i, N_STROKE, b"none")) && (fill.is_static(d, b"none") || attr_is(d, i, N_FILL, b"none")) {
+            i = drop_node(mut d, i)
+            continue
+        }
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+priv fn remove_attrs_starting(mut d: Doc, i: u32, p: [u8]) {
+    let a = d.node(i).attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        a = r.next
+        if starts_with(d.names.text_of(r.name), p) { d.remove_attr(i, r.name) }
+    }
+}

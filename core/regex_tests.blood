@@ -1,0 +1,26 @@
+namespace fleam
+
+test "a regular expression matches like JavaScript's" {
+    // Pattern, flags, text and whether it matches.
+    let cases: Vec<(str, str, str, bool)> = [
+        ("^!", "", "! x", true), ("^!", "", "x !", false), ("a.c", "", "xabcx", true), ("a.c", "", "a\nc", false), ("a.c", "s", "a\nc", true)
+        ("^(a|bc)+$", "", "abcbca", true), ("^(a|bc)+$", "", "abcb", false), ("a{2,3}$", "", "baaa", true), ("^a{2,3}$", "", "aaaa", false), ("^a{2,}$", "", "aaaa", true)
+        ("[^a-c\\d]", "", "abc123", false), ("[^a-c\\d]", "", "abc-123", true), ("[\\w-]+\\.svg$", "", "icon-1.svg", true), ("\\bcat\\b", "", "a cat.", true), ("\\bcat\\b", "", "concat", false)
+        ("ICON", "i", "my-icon", true), ("[A-Z]", "i", "q", true), ("^b", "m", "a\nb", true), ("^b", "", "a\nb", false), ("(?:x|)y??z", "", "z", true), ("(a*)*b", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", false)
+        ("\\u00e9\\x41", "", "éA", true), ("^.$", "", "😀", true), ("[\\s\\S]", "", "", false), ("", "", "", true), ("a{,2}", "", "a{,2}", true), ("[\\]]", "", "]", true)
+    ]
+    for c in cases {
+        let re = try { Regex.parse(c.0, c.1)? } catch { RegexError { .. } => { assert false; return } }
+        assert re.matches(c.2) == c.3
+    }
+}
+
+test "a regular expression refuses what it does not know" {
+    for source in ["(?=a)", "(?<!a)", "(a)\\1", "a**", "(a", "a)", "[a", "[z-a]", "a{3,2}", "\\p{L}", "a{9999}"] {
+        let refused = try {
+            let _ = Regex.parse(source, "")?
+            false
+        } catch { RegexError { .. } => true }
+        assert refused
+    }
+}

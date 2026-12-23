@@ -1,0 +1,459 @@
+/// Turns an SVGO configuration value into plugins with their options.
+namespace fleam
+
+@derive(Copy)
+pub enum DataUri { Off, Base64, Encoded, Plain }
+
+/// SVGO's plugins outside `preset-default`, to tell a missing one from a misspelt one.
+priv const OTHER_PLUGINS: str = " addAttributesToSVGElement addClassesToSVGElement cleanupListOfValues convertOneStopGradients convertStyleToAttrs prefixIds removeAttributesBySelector removeAttrs removeDimensions removeElementsByAttr removeOffCanvasPaths removeRasterImages removeScripts removeStyleElement removeTitle removeViewBox removeXlink removeXMLNS reusePaths "
+
+priv const FIXED_OUTPUT: str = "doctypeStart doctypeEnd procInstStart procInstEnd tagOpenStart tagOpenEnd tagCloseStart tagCloseEnd tagShortStart tagShortEnd attrStart attrEnd commentStart commentEnd cdataStart cdataEnd textStart textEnd regEntities regValEntities encodeEntity"
+
+pub fn Config.new() -> Config { Config { plugins: [], js2svg: Js2Svg {}, multipass: false, datauri: .Off, warnings: [] } }
+
+/// SVGO's defaults: `preset-default` alone.
+pub fn Config.standard() -> Config {
+    let c = Config.new()
+    let none: Vec<Member> = []
+    add_preset(mut c, none) ?? ()
+    c
+}
+
+/// Reads options out of a plugin's parameters, naming the plugin when one is wrong.
+priv struct Params { plugin: str, list: Vec<Member> }
+
+priv fn wrong<T>(p: Params, key: str, want: str) -> T fails { ConfigError } { refuse("${p.plugin}: `$key` must be $want", NO_PLACE)? }
+
+priv fn on(p: Params, key: str, missing: bool) -> bool {
+    if member_at(p.list, key) is .Some(k) { p.list[k].value.truthy() } else { missing }
+}
+
+/// A number of digits; `missing` when the option is not there.
+priv fn digits(p: Params, key: str, missing: i64) -> i64 fails { ConfigError } {
+    let .Some(k) = member_at(p.list, key) else { return missing }
+    if p.list[k].value is .Num(n) { if n >= 0.0 && n <= 20.0 { return n.to_i64() } }
+    wrong(p, key, "a whole number from 0 to 20")?
+}
+
+priv fn texts(p: Params, key: str, missing: Vec<str>) -> Vec<str> fails { ConfigError } {
+    let .Some(k) = member_at(p.list, key) else { return missing.clone() }
+    let out: Vec<str> = []
+    match p.list[k].value {
+        .Text(t) => out.push(t.clone())
+        .List(l) => for v in l { if v is .Text(t) { out.push(t.clone()) } else { return wrong(p, key, "a list of strings")? } }
+        _ => if p.list[k].value.truthy() { return wrong(p, key, "a list of strings")? }
+    }
+    out
+}
+
+priv fn pattern_of(p: Params, key: str, source: str, flags: str) -> Regex fails { ConfigError } {
+    try { Regex.parse(source, flags)? } catch { RegexError { reason } => return refuse("${p.plugin}: `$key`: $reason", NO_PLACE)? }
+}
+
+priv fn comments_plugin(p: Params) -> Plugin fails { ConfigError } {
+    let .Some(k) = member_at(p.list, "preservePatterns") else { return .RemoveComments { keep_legal: true, keep: [] } }
+    let keep: Vec<Regex> = []
+    let legal = false
+    match p.list[k].value {
+        .List(l) => for v in l {
+            let source = ""
+            let flags = ""
+            match v {
+                .Text(t) => source = t.clone()
+                .Pattern { source: s, flags: f } => {
+                    source = s.clone()
+                    flags = f.clone()
+                }
+                _ => return wrong(p, "preservePatterns", "a list of regular expressions")?
+            }
+            if source == "^!" { legal = true } else {
+                let re = pattern_of(p, "preservePatterns", source, flags)?
+                keep.push(move re)
+            }
+        }
+        _ => if p.list[k].value.truthy() { return wrong(p, "preservePatterns", "a list of regular expressions, or false")? }
+    }
+    .RemoveComments { keep_legal: legal, keep }
+}
+
+priv fn colors_plugin(p: Params) -> Plugin fails { ConfigError } {
+    let current: CurrentColor = .Off
+    if member_at(p.list, "currentColor") is .Some(k) {
+        current = match p.list[k].value {
+            .Text(t) => if t.len() > 0 { .Only(t.clone()) } else { .Off }
+            .Pattern { source, flags } => .Like(pattern_of(p, "currentColor", source, flags)?)
+            _ => if p.list[k].value.truthy() { .All } else { .Off }
+        }
+    }
+    let convert: LetterCase = .Lower
+    if member_at(p.list, "convertCase") is .Some(k) {
+        convert = .Keep
+        if p.list[k].value is .Text(t) { if t == "lower" { convert = .Lower } else if t == "upper" { convert = .Upper } }
+    }
+    .ConvertColors(ConvertColors { current_color: current, names2hex: on(p, "names2hex", true), rgb2hex: on(p, "rgb2hex", true), convert_case: convert, shorthex: on(p, "shorthex", true), shortname: on(p, "shortname", true) })
+}
+
+priv fn styles_plugin(p: Params) -> Plugin {
+    let o = MinifyStyles.new()
+    o.css.restructure = on(p, "restructure", true)
+    o.css.force_media_merge = on(p, "forceMediaMerge", false)
+    if member_at(p.list, "comments") is .Some(k) {
+        o.css.comments = .None
+        match p.list[k].value {
+            .Bool(b) => if b { o.css.comments = .All }
+            .Text(t) => if t == "exclamation" { o.css.comments = .All } else if t == "first-exclamation" { o.css.comments = .First }
+            _ => {}
+        }
+    }
+    if member_at(p.list, "usage") is .Some(k) {
+        match p.list[k].value {
+            .Bool(b) => {
+                o.tags = b
+                o.ids = b
+                o.classes = b
+            }
+            .Record(l) => {
+                let u = Params { plugin: "minifyStyles usage", list: l.clone() }
+                o.tags = on(u, "tags", true)
+                o.ids = on(u, "ids", true)
+                o.classes = on(u, "classes", true)
+                o.force = on(u, "force", false)
+            }
+            _ => {}
+        }
+    }
+    .MinifyStyles(o)
+}
+
+priv fn path_plugin(p: Params) -> Plugin fails { ConfigError } {
+    let o = ConvertPathData {}
+    o.apply_transforms = on(p, "applyTransforms", true)
+    o.apply_transforms_stroked = on(p, "applyTransformsStroked", true)
+    if member_at(p.list, "makeArcs") is .Some(k) {
+        let good = false
+        if p.list[k].value is .Record(l) {
+            if member_at(l, "threshold") is .Some(a) && member_at(l, "tolerance") is .Some(b) {
+                if l[a].value is .Num(x) && l[b].value is .Num(y) {
+                    o.arc_threshold = x
+                    o.arc_tolerance = y
+                    good = true
+                }
+            }
+        } else if !p.list[k].value.truthy() {
+            o.make_arcs = false
+            good = true
+        }
+        if !good { return wrong(p, "makeArcs", "false or { threshold, tolerance }")? }
+    }
+    o.straight_curves = on(p, "straightCurves", true)
+    o.convert_to_q = on(p, "convertToQ", true)
+    o.line_shorthands = on(p, "lineShorthands", true)
+    o.convert_to_z = on(p, "convertToZ", true)
+    o.curve_smooth_shorthands = on(p, "curveSmoothShorthands", true)
+    let exact = false
+    if member_at(p.list, "floatPrecision") is .Some(k) { if p.list[k].value is .Bool(b) { exact = !b } }
+    o.float_precision = if exact { -1 } else { digits(p, "floatPrecision", 3)? }
+    o.transform_precision = digits(p, "transformPrecision", 5)?
+    o.smart_arc_rounding = on(p, "smartArcRounding", true)
+    o.remove_useless = on(p, "removeUseless", true)
+    o.collapse_repeated = on(p, "collapseRepeated", true)
+    o.utilize_absolute = on(p, "utilizeAbsolute", true)
+    o.leading_zero = on(p, "leadingZero", true)
+    o.negative_extra_space = on(p, "negativeExtraSpace", true)
+    o.no_space_after_flags = on(p, "noSpaceAfterFlags", false)
+    o.force_absolute_path = on(p, "forceAbsolutePath", false)
+    .ConvertPathData(o)
+}
+
+priv fn hidden_plugin(p: Params) -> Plugin {
+    .RemoveHiddenElems(RemoveHiddenElems {
+        is_hidden: on(p, "isHidden", true)
+        display_none: on(p, "displayNone", true)
+        opacity0: on(p, "opacity0", true)
+        circle_r0: on(p, "circleR0", true)
+        ellipse_rx0: on(p, "ellipseRX0", true)
+        ellipse_ry0: on(p, "ellipseRY0", true)
+        rect_width0: on(p, "rectWidth0", true)
+        rect_height0: on(p, "rectHeight0", true)
+        pattern_width0: on(p, "patternWidth0", true)
+        pattern_height0: on(p, "patternHeight0", true)
+        image_width0: on(p, "imageWidth0", true)
+        image_height0: on(p, "imageHeight0", true)
+        path_empty_d: on(p, "pathEmptyD", true)
+        polyline_empty_points: on(p, "polylineEmptyPoints", true)
+        polygon_empty_points: on(p, "polygonEmptyPoints", true)
+    })
+}
+
+/// The plugin SVGO calls `p.plugin`, with the options in `p`.
+priv fn build_plugin(p: Params) -> Plugin fails { ConfigError } {
+    let made: Plugin = match p.plugin {
+        "removeDoctype" => .RemoveDoctype
+        "removeXMLProcInst" => .RemoveXmlProcInst
+        "removeComments" => comments_plugin(p)?
+        "removeDeprecatedAttrs" => .RemoveDeprecatedAttrs { remove_unsafe: on(p, "removeUnsafe", false) }
+        "removeMetadata" => .RemoveMetadata
+        "removeEditorsNSData" => {
+            let extra = ""
+            for t in texts(p, "additionalNamespaces", [])? { extra = "$extra $t" }
+            .RemoveEditorsNsData { extra: if extra.len() > 0 { "$extra " } else { extra } }
+        }
+        "cleanupAttrs" => .CleanupAttrs(CleanupAttrs { newlines: on(p, "newlines", true), trim: on(p, "trim", true), spaces: on(p, "spaces", true) })
+        "mergeStyles" => .MergeStyles
+        "inlineStyles" => .InlineStyles(InlineStyles { only_matched_once: on(p, "onlyMatchedOnce", true), remove_matched_selectors: on(p, "removeMatchedSelectors", true), use_mqs: texts(p, "useMqs", ["", "screen"])?, use_pseudos: texts(p, "usePseudos", [""])? })
+        "minifyStyles" => styles_plugin(p)
+        "cleanupIds" => .CleanupIds(CleanupIds { remove: on(p, "remove", true), minify: on(p, "minify", true), preserve: texts(p, "preserve", [])?, preserve_prefixes: texts(p, "preservePrefixes", [])?, force: on(p, "force", false) })
+        "removeUselessDefs" => .RemoveUselessDefs
+        "cleanupNumericValues" => .CleanupNumericValues(CleanupNumericValues { float_precision: digits(p, "floatPrecision", 3)?, leading_zero: on(p, "leadingZero", true), default_px: on(p, "defaultPx", true), convert_to_px: on(p, "convertToPx", true) })
+        "convertColors" => colors_plugin(p)?
+        "removeUnknownsAndDefaults" => .RemoveUnknownsAndDefaults(RemoveUnknownsAndDefaults {
+            unknown_content: on(p, "unknownContent", true)
+            unknown_attrs: on(p, "unknownAttrs", true)
+            default_attrs: on(p, "defaultAttrs", true)
+            default_markup_declarations: on(p, "defaultMarkupDeclarations", true)
+            useless_overrides: on(p, "uselessOverrides", true)
+            keep_data_attrs: on(p, "keepDataAttrs", true)
+            keep_aria_attrs: on(p, "keepAriaAttrs", true)
+            keep_role_attr: on(p, "keepRoleAttr", false)
+        })
+        "removeNonInheritableGroupAttrs" => .RemoveNonInheritableGroupAttrs
+        "removeUselessStrokeAndFill" => .RemoveUselessStrokeAndFill(RemoveUselessStrokeAndFill { stroke: on(p, "stroke", true), fill: on(p, "fill", true), remove_none: on(p, "removeNone", false) })
+        "cleanupEnableBackground" => .CleanupEnableBackground
+        "removeHiddenElems" => hidden_plugin(p)
+        "removeEmptyText" => .RemoveEmptyText(RemoveEmptyText { text: on(p, "text", true), tspan: on(p, "tspan", true), tref: on(p, "tref", true) })
+        "convertShapeToPath" => .ConvertShapeToPath(ConvertShapeToPath { convert_arcs: on(p, "convertArcs", false), float_precision: digits(p, "floatPrecision", -1)? })
+        "convertEllipseToCircle" => .ConvertEllipseToCircle
+        "moveElemsAttrsToGroup" => .MoveElemsAttrsToGroup
+        "moveGroupAttrsToElems" => .MoveGroupAttrsToElems
+        "collapseGroups" => .CollapseGroups
+        "convertPathData" => path_plugin(p)?
+        "convertTransform" => .ConvertTransform(ConvertTransform {
+            convert_to_shorts: on(p, "convertToShorts", true)
+            deg_precision: digits(p, "degPrecision", -1)?
+            float_precision: digits(p, "floatPrecision", 3)?
+            transform_precision: digits(p, "transformPrecision", 5)?
+            matrix_to_transform: on(p, "matrixToTransform", true)
+            short_translate: on(p, "shortTranslate", true)
+            short_scale: on(p, "shortScale", true)
+            short_rotate: on(p, "shortRotate", true)
+            remove_useless: on(p, "removeUseless", true)
+            collapse_into_one: on(p, "collapseIntoOne", true)
+            leading_zero: on(p, "leadingZero", true)
+            negative_extra_space: on(p, "negativeExtraSpace", false)
+        })
+        "removeEmptyAttrs" => .RemoveEmptyAttrs
+        "removeEmptyContainers" => .RemoveEmptyContainers
+        "mergePaths" => .MergePaths(MergePaths { force: on(p, "force", false), float_precision: digits(p, "floatPrecision", 3)?, no_space_after_flags: on(p, "noSpaceAfterFlags", false) })
+        "removeUnusedNS" => .RemoveUnusedNs
+        "sortAttrs" => {
+            let o = SortAttrs.new()
+            o.order = texts(p, "order", o.order)?
+            if member_at(p.list, "xmlnsOrder") is .Some(k) {
+                o.xmlns_front = false
+                if p.list[k].value is .Text(t) { o.xmlns_front = t == "front" }
+            }
+            .SortAttrs(o)
+        }
+        "sortDefsChildren" => .SortDefsChildren
+        "removeDesc" => .RemoveDesc { remove_any: on(p, "removeAny", false) }
+        _ => {
+            let name = p.plugin
+            if has_word(OTHER_PLUGINS, name) { return refuse("plugin \"$name\" is not in fleam: it has the plugins of preset-default only", NO_PLACE)? }
+            return refuse("Unknown builtin plugin \"$name\" specified.", NO_PLACE)?
+        }
+    };
+    made
+}
+
+/// Adds `preset-default` with its `floatPrecision` and `overrides`.
+priv fn add_preset(mut c: Config, params: Vec<Member>) fails { ConfigError } {
+    let changes: Vec<Member> = []
+    if member_at(params, "overrides") is .Some(k) {
+        if params[k].value is .Record(l) { changes = l.clone() } else if params[k].value.truthy() { return refuse("preset-default: `overrides` must be an object", NO_PLACE)? }
+    }
+    for m in changes {
+        let known = false
+        for name in PRESET_DEFAULT.split(" ") { if name == m.key { known = true } }
+        if !known { c.warnings.push("You are trying to configure ${m.key} which is not part of preset-default.") }
+    }
+    for name in PRESET_DEFAULT.split(" ") {
+        let list: Vec<Member> = []
+        if member_at(params, "floatPrecision") is .Some(k) { if !(params[k].value is .Null) { put_member(mut list, "floatPrecision", params[k].value) } }
+        if member_at(changes, name) is .Some(k) {
+            match changes[k].value {
+                .Bool(b) => if !b { continue }
+                .Record(l) => for m in l { put_member(mut list, m.key, m.value) }
+                _ => {}
+            }
+        }
+        let p = build_plugin(Params { plugin: name.clone(), list })?
+        c.plugins.push(move p)
+    }
+}
+
+priv fn add_plugin(mut c: Config, v: Value, precision: Option<Value>) fails { ConfigError } {
+    let name = ""
+    let list: Vec<Member> = []
+    match v {
+        .Text(t) => name = t.clone()
+        .Record(l) => {
+            let .Some(k) = member_at(l, "name") else { return refuse("Plugin name must be specified", NO_PLACE)? }
+            if l[k].value is .Text(t) { name = t.clone() } else { return refuse("Plugin name must be a string", NO_PLACE)? }
+            if member_at(l, "fn") is .Some(_) { return refuse("plugin \"$name\" has its own `fn`: custom plugins are JavaScript and fleam cannot run them", NO_PLACE)? }
+            if member_at(l, "params") is .Some(q) { if l[q].value is .Record(own) { list = own.clone() } }
+        }
+        _ => {
+            c.warnings.push("plugins list includes null or undefined elements, these will be ignored.")
+            return
+        }
+    }
+    if precision is .Some(x) { put_member(mut list, "floatPrecision", x) }
+    if name == "preset-default" { return add_preset(mut c, list)? }
+    let p = build_plugin(Params { plugin: name, list })?
+    c.plugins.push(move p)
+}
+
+priv fn read_output(l: Vec<Member>) -> Js2Svg fails { ConfigError } {
+    let o = Js2Svg {}
+    for key in FIXED_OUTPUT.split(" ") { if member_at(l, key) is .Some(_) { return refuse("js2svg: `$key` cannot be changed in fleam", NO_PLACE)? } }
+    let p = Params { plugin: "js2svg", list: l.clone() }
+    o.pretty = on(p, "pretty", false)
+    o.use_short_tags = on(p, "useShortTags", true)
+    o.final_newline = on(p, "finalNewline", false)
+    if member_at(l, "eol") is .Some(k) { if l[k].value is .Text(t) { if t == "crlf" { o.eol = .Crlf } } }
+    if member_at(l, "indent") is .Some(k) {
+        match l[k].value {
+            .Num(n) => if n == n && n < 1000.0 { o.indent = if n < 0.0 { -1 } else { n.to_i64() } }
+            .Text(t) => if t.len() > 0 { o.indent_text = t.clone() } else { o.indent = 0 }
+            _ => {}
+        }
+    }
+    o
+}
+
+/// The configuration an SVGO configuration object stands for.
+pub fn read_config(v: Value) -> Config fails { ConfigError } {
+    let c = Config.new()
+    let .Record(l) = v else { return refuse("Config should be an object", NO_PLACE)? }
+    if member_at(l, "multipass") is .Some(k) { c.multipass = l[k].value.truthy() }
+    if member_at(l, "js2svg") is .Some(k) { if l[k].value is .Record(o) { c.js2svg = read_output(o)? } }
+    if member_at(l, "datauri") is .Some(k) {
+        if l[k].value is .Text(t) {
+            c.datauri = match t {
+                "base64" => .Base64
+                "enc" => .Encoded
+                "unenc" => .Plain
+                _ => .Off
+            }
+        }
+    }
+    let precision: Option<Value> = .None
+    if member_at(l, "floatPrecision") is .Some(k) { if !(l[k].value is .Null) { precision = .Some(l[k].value.clone()) } }
+    if member_at(l, "plugins") is .Some(k) {
+        match l[k].value {
+            .List(list) => {
+                for x in list { add_plugin(mut c, x, precision)? }
+                return c
+            }
+            .Null => {}
+            _ => if l[k].value.truthy() { return refuse("malformed config, `plugins` property must be an array.", NO_PLACE)? }
+        }
+    }
+    add_plugin(mut c, .Text("preset-default"), precision)?
+    c
+}
+
+/// Rewrites `out` as a data URI.
+priv fn to_data_uri(mut out: std.bytes.Bytes, kind: DataUri) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("data:image/svg+xml")
+    match kind {
+        .Off => return
+        .Base64 => {
+            b.push_str(";base64,")
+            let letters: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+            let i: u64 = 0
+            while i < out.len() {
+                let left = out.len() - i
+                let x = out.byte(i).to_u32() << 16
+                if left > 1 { x = x | (out.byte(i + 1).to_u32() << 8) }
+                if left > 2 { x = x | out.byte(i + 2).to_u32() }
+                b.push_byte(letters[(x >> 18).to_u64()])
+                b.push_byte(letters[((x >> 12) & 63).to_u64()])
+                b.push_byte(if left > 1 { letters[((x >> 6) & 63).to_u64()] } else { '=' })
+                b.push_byte(if left > 2 { letters[(x & 63).to_u64()] } else { '=' })
+                i += 3
+            }
+        }
+        .Encoded => {
+            b.push_byte(',')
+            for i in 0..out.len() {
+                let c = out.byte(i)
+                let plain = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                for x in b"-_.!~*'()" { if x == c { plain = true } }
+                if plain { b.push_byte(c) } else {
+                    b.push_byte('%')
+                    b.push_hex(c.to_u64(), 2, .Upper)
+                }
+            }
+        }
+        .Plain => {
+            b.push_byte(',')
+            b.push_bytes(out)
+        }
+    }
+    out.clear()
+    out.push_bytes(b)
+}
+
+/// Finds `data:image/svg+xml` in `s` and appends the SVG it holds, or `s` itself when it is not there.
+pub fn decode_data_uri(s: [u8], mut out: std.bytes.Bytes) {
+    let head: [u8] = "data:image/svg+xml"
+    let i = std.bytes.find(s, 0, s.len(), head)
+    if i + head.len() > s.len() {
+        out.push_bytes(s)
+        return
+    }
+    i += head.len()
+    if starts_with(s[i..], b";charset=") {
+        i += 1
+        while i < s.len() && s[i] != ';' && s[i] != ',' { i += 1 }
+    }
+    let coded = starts_with(s[i..], b";base64")
+    if coded { i += 7 }
+    if i >= s.len() || s[i] != ',' {
+        out.push_bytes(s)
+        return
+    }
+    let data = s[i + 1..]
+    if coded {
+        let bits: u32 = 0
+        let n: u32 = 0
+        for b in data {
+            let v: u32 = 64
+            if b >= 'A' && b <= 'Z' { v = (b - 'A').to_u32() } else if b >= 'a' && b <= 'z' { v = (b - 'a').to_u32() + 26 } else if b >= '0' && b <= '9' { v = (b - '0').to_u32() + 52 } else if b == '+' || b == '-' { v = 62 } else if b == '/' || b == '_' { v = 63 }
+            if v == 64 { continue }
+            bits = ((bits << 6) | v) & 0xfffff
+            n += 6
+            if n >= 8 {
+                n -= 8
+                out.push_byte(((bits >> n) & 255).to_u8())
+            }
+        }
+    } else if data.len() > 0 && data[0] == '%' {
+        let k: u64 = 0
+        while k < data.len() {
+            if data[k] == '%' && js_hex(data, k + 1, 2) is .Some(v) {
+                out.push_byte(v.to_u8())
+                k += 3
+            } else {
+                out.push_byte(data[k])
+                k += 1
+            }
+        }
+    } else if data.len() > 0 && data[0] == '<' {
+        out.push_bytes(data)
+    } else {
+        out.push_bytes(s)
+    }
+}

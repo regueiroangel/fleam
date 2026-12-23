@@ -1,0 +1,20 @@
+# Built by tools/
+.blood/
+build/
+dist/
+npm/fleam.wasm
+npm/index.cjs
+npm/LICENSE
+npm/THIRD-PARTY-NOTICES.md
+
+# Downloaded by bench/setup.sh and corpus/fetch.sh
+node_modules/
+vendor/
+tools/bin/
+tools/lld/
+tools/.crates*
+corpus/raw/
+corpus/svg/
+corpus/large/
+
+/out/

@@ -1,0 +1,784 @@
+/// SVGO's `convertPathData`: rewrites path data in its shortest form.
+namespace fleam
+
+@derive(Copy)
+pub struct ConvertPathData {
+    pub apply_transforms: bool = true
+    pub apply_transforms_stroked: bool = true
+    pub make_arcs: bool = true
+    pub arc_threshold: f64 = 2.5
+    pub arc_tolerance: f64 = 0.5
+    pub straight_curves: bool = true
+    pub convert_to_q: bool = true
+    pub line_shorthands: bool = true
+    pub convert_to_z: bool = true
+    pub curve_smooth_shorthands: bool = true
+    /// Negative means `false`: keep every digit.
+    pub float_precision: i64 = 3
+    pub transform_precision: i64 = 5
+    pub smart_arc_rounding: bool = true
+    pub remove_useless: bool = true
+    pub collapse_repeated: bool = true
+    pub utilize_absolute: bool = true
+    pub leading_zero: bool = true
+    pub negative_extra_space: bool = true
+    pub no_space_after_flags: bool = false
+    pub force_absolute_path: bool = false
+}
+
+@derive(Copy)
+struct Rounding {
+    /// `false` when numbers keep every digit.
+    on: bool
+    p: u32
+    strong: bool
+    error: f64
+    arc_threshold: f64
+    arc_tolerance: f64
+    // Scales for one digit less, the precision and one digit more.
+    low: f64
+    mid: f64
+    high: f64
+}
+
+@derive(Copy)
+struct Circle { center: [f64; 2], radius: f64 }
+
+@derive(Copy)
+struct PathSafety { use_z: bool, stroke: bool, linecap: bool, marker_mid: bool }
+
+/// Storage reused between paths.
+pub struct PathWork {
+    pub items: Vec<PathItem>
+    pub order: Vec<u32>
+    pub kept: Vec<u32>
+    /// Curves that arcs came from.
+    /// The curves arcs came from. Cached path data refers to them, so they last as long as the cache.
+    pub curves: Vec<[f64; 6]>
+    pub scratch: std.bytes.Bytes
+    pub taken: Vec<u32>
+}
+
+pub fn PathWork.new() -> PathWork { PathWork { items: [], order: [], kept: [], curves: [], scratch: std.bytes.Bytes.new(), taken: [] } }
+
+const PI: f64 = 3.141592653589793
+
+@inline
+priv fn Rounding.one(r: Rounding, x: f64) -> f64 {
+    if !r.strong { return js_round(x) }
+    let fixed = js_round(x * r.mid) / r.mid
+    if fixed == x { return x }
+    let rounded = js_round(x * r.low) / r.low
+    if js_round((rounded - x).abs() * r.high) / r.high >= r.error { fixed } else { rounded }
+}
+
+@inline
+priv fn Rounding.all(r: Rounding, mut a: [f64], n: u64) { for i in 0..n { a[i] = r.one(a[i]) } }
+
+/// `Math.hypot` as V8 computes it.
+pub fn js_hypot(a: f64, b: f64) -> f64 {
+    let x = a.abs()
+    let y = b.abs()
+    let m = if x > y { x } else { y }
+    if m == 0.0 { return 0.0 }
+    if x.is_nan() || y.is_nan() { return x + y }
+    let p = x / m
+    let sum = p * p
+    let q = y / m
+    let add = q * q
+    ((sum + add).sqrt()) * m
+}
+
+@inline
+priv fn is_lower(c: u8) -> bool { c >= 'a' }
+
+@inline
+priv fn lower_cmd(c: u8) -> u8 { if c < 'a' { c + 32 } else { c } }
+
+/// Arguments from the end, `NaN` where JavaScript reads `undefined`.
+@inline
+priv fn from_end(a: [f64; 7], n: u8, back: u8) -> f64 { if back > n { 0.0 / 0.0 } else { a[(n - back).to_u64()] } }
+
+/// Turns absolute commands into relative ones and records absolute positions.
+priv fn to_relative(mut items: Vec<PathItem>) {
+    let start: [f64; 2] = [0.0, 0.0]
+    let cur: [f64; 2] = [0.0, 0.0]
+    let prev: [f64; 2] = [0.0, 0.0]
+    for i in 0..items.len() {
+        let c = items[i].cmd
+        let l = lower_cmd(c)
+        if l == 'z' {
+            cur = start
+        } else {
+            let n = items[i].n.to_u64()
+            if l == 'h' {
+                if c == 'H' { items[i].args[0] -= cur[0] }
+                cur[0] += items[i].args[0]
+            } else if l == 'v' {
+                if c == 'V' { items[i].args[0] -= cur[1] }
+                cur[1] += items[i].args[0]
+            } else {
+                if c != l {
+                    let k: u64 = if l == 'a' { 5 } else { 0 }
+                    while k < n {
+                        let axis = if l == 'a' { k - 5 } else { k & 1 }
+                        items[i].args[k] -= cur[axis]
+                        k += 1
+                    }
+                }
+                cur[0] += items[i].args[n - 2]
+                cur[1] += items[i].args[n - 1]
+                if l == 'm' { start = cur }
+            }
+            if i != 0 { items[i].cmd = l }
+        }
+        items[i].base = prev
+        items[i].coords = cur
+        prev = cur
+    }
+}
+
+priv fn intersection(c: [f64; 8]) -> Option<[f64; 2]> {
+    let a1 = c[1] - c[3]
+    let b1 = c[2] - c[0]
+    let c1 = c[0] * c[3] - c[2] * c[1]
+    let a2 = c[5] - c[7]
+    let b2 = c[6] - c[4]
+    let c2 = c[4] * c[7] - c[5] * c[6]
+    let denom = a1 * b2 - a2 * b1
+    if denom == 0.0 || denom.is_nan() { return .None }
+    let x = (b1 * c2 - b2 * c1) / denom
+    let y = (a1 * c2 - a2 * c1) / -denom
+    if x.is_finite() && y.is_finite() { .Some([x, y]) } else { .None }
+}
+
+priv fn is_convex(d: [f64; 6]) -> bool {
+    let .Some(c) = intersection([0.0, 0.0, d[2], d[3], d[0], d[1], d[4], d[5]]) else { return false }
+    (d[2] < c[0]) == (c[0] < 0.0) && (d[3] < c[1]) == (c[1] < 0.0) && (d[4] < c[0]) == (c[0] < d[0]) && (d[5] < c[1]) == (c[1] < d[1])
+}
+
+@inline
+priv fn bezier_point(c: [f64; 6], t: f64) -> [f64; 2] {
+    let sqr = t * t
+    let cub = sqr * t
+    let mt = 1.0 - t
+    let sqm = mt * mt;
+    [
+        3.0 * sqm * t * c[0] + 3.0 * mt * sqr * c[2] + cub * c[4]
+        3.0 * sqm * t * c[1] + 3.0 * mt * sqr * c[3] + cub * c[5]
+    ]
+}
+
+@inline
+priv fn js_min(a: f64, b: f64) -> f64 { if a.is_nan() || b.is_nan() { 0.0 / 0.0 } else if a < b { a } else { b } }
+
+@inline
+priv fn on_circle(c: [f64; 6], t: f64, o: Circle, tolerance: f64) -> bool {
+    let p = bezier_point(c, t)
+    (js_hypot(p[0] - o.center[0], p[1] - o.center[1]) - o.radius).abs() <= tolerance
+}
+
+priv fn find_circle(c: [f64; 6], r: Rounding) -> Option<Circle> {
+    let mid = bezier_point(c, 0.5)
+    let m1: [f64; 2] = [mid[0] / 2.0, mid[1] / 2.0]
+    let m2: [f64; 2] = [(mid[0] + c[4]) / 2.0, (mid[1] + c[5]) / 2.0]
+    let .Some(center) = intersection([
+        m1[0], m1[1], m1[0] + m1[1], m1[1] - m1[0]
+        m2[0], m2[1], m2[0] + (m2[1] - mid[1]), m2[1] - (m2[0] - mid[0])
+    ]) else { return .None }
+    let radius = js_hypot(0.0 - center[0], 0.0 - center[1])
+    let tolerance = js_min(r.arc_threshold * r.error, (r.arc_tolerance * radius) / 100.0)
+    let o = Circle { center, radius }
+    if radius < 1e15 && on_circle(c, 0.25, o, tolerance) && on_circle(c, 0.75, o, tolerance) { .Some(o) } else { .None }
+}
+
+priv fn is_arc(c: [f64; 6], o: Circle, r: Rounding) -> bool {
+    let t = js_min(r.arc_threshold * r.error, (r.arc_tolerance * o.radius) / 100.0)
+    on_circle(c, 0.0, o, t) && on_circle(c, 0.25, o, t) && on_circle(c, 0.5, o, t) && on_circle(c, 0.75, o, t) && on_circle(c, 1.0, o, t)
+}
+
+priv fn is_arc_prev(c: [f64; 6], o: Circle, r: Rounding) -> bool { is_arc(c, Circle { center: [o.center[0] + c[4], o.center[1] + c[5]], radius: o.radius }, r) }
+
+priv fn arc_angle(c: [f64; 6], center: [f64; 2]) -> f64 {
+    let x1 = -center[0]
+    let y1 = -center[1]
+    let x2 = c[4] - center[0]
+    let y2 = c[5] - center[1]
+    ((x1 * x2 + y1 * y2) / ((x1 * x1 + y1 * y1) * (x2 * x2 + y2 * y2)).sqrt()).acos()
+}
+
+/// Do the control points of a curve lie on the line between its ends?
+priv fn is_straight(d: [f64], error: f64) -> bool {
+    let i = d.len() - 2
+    let a = -d[i + 1]
+    let b = d[i]
+    let k = 1.0 / (a * a + b * b)
+    if i <= 1 || !k.is_finite() { return false }
+    while i >= 2 {
+        i -= 2
+        let m = a * d[i] + b * d[i + 1]
+        if (m * m * k).sqrt() > error { return false }
+    }
+    true
+}
+
+/// The sagitta of an arc, `NaN` where SVGO has none.
+priv fn sagitta_of(a: [f64; 7], error: f64) -> f64 {
+    let none = 0.0 / 0.0
+    if a[3] == 1.0 || (a[0] - a[1]).abs() > error { return none }
+    let chord = js_hypot(a[5], a[6])
+    if chord > a[0] * 2.0 { return none }
+    a[0] - (a[0] * a[0] - 0.25 * (chord * chord)).sqrt()
+}
+
+@inline
+priv fn reflect(p: [f64; 2], base: [f64; 2]) -> [f64; 2] { [2.0 * base[0] - p[0], 2.0 * base[1] - p[1]] }
+
+/// Gives a shorthand curve the control point it takes from the curve before it, `a[..n]`.
+priv fn make_longhand(mut it: PathItem, a: [f64; 7], n: u8) {
+    let x = from_end(a, n, 2) - from_end(a, n, 4)
+    let y = from_end(a, n, 1) - from_end(a, n, 3)
+    if it.cmd == 's' { it.cmd = 'c' } else if it.cmd == 't' { it.cmd = 'q' }
+    unshift2(mut it, x, y)
+}
+
+priv fn unshift2(mut it: PathItem, x: f64, y: f64) {
+    let i = it.n.to_u64()
+    while i > 0 {
+        i -= 1
+        if i + 2 < 7 { it.args[i + 2] = it.args[i] }
+    }
+    it.args[0] = x
+    it.args[1] = y
+    it.n += 2
+}
+
+@inline
+priv fn first6(a: [f64; 7]) -> [f64; 6] { [a[0], a[1], a[2], a[3], a[4], a[5]] }
+
+/// The length of one command with its arguments rounded.
+priv fn item_len(it: PathItem, r: Rounding, st: NumberStyle, mut scratch: std.bytes.Bytes) -> u64 {
+    let a = it.args
+    let n = it.n.to_u64()
+    r.all(mut a, n)
+    1 + args_len(a[..n], st, mut scratch)
+}
+
+/// Drops the first `k` of `n` arguments.
+@inline
+priv fn drop_first(mut a: [f64; 7], n: u64, k: u64) { for i in k..n { a[i - k] = a[i] } }
+
+priv fn all_zero(a: [f64]) -> bool {
+    for x in a { if x != 0.0 { return false } }
+    true
+}
+
+/// The main pass: one visit per command, dropping and merging as it goes.
+priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: PathSafety) {
+    let st = NumberStyle { leading_zero: o.leading_zero, negative_extra_space: o.negative_extra_space }
+    let error = r.error
+    let rel: [f64; 2] = [0.0, 0.0]
+    let path_base: [f64; 2] = [0.0, 0.0]
+    let prev: u32 = NIL
+    let q_prev: Option<[f64; 2]> = .None
+    let index: u64 = 0
+    w.kept.clear()
+    while index < w.order.len() {
+        let at = index
+        index += 1
+        let id = w.order[at]
+        let ii = id.to_u64()
+        let q_control = q_prev
+        let cmd = w.items[ii].cmd
+        let n = w.items[ii].n
+        let data = w.items[ii].args
+        let base = w.items[ii].base
+        let coords = w.items[ii].coords
+        let prev_cmd: u8 = if prev == NIL { 0 } else { w.items[prev.to_u64()].cmd }
+        let next: u32 = if at + 1 < w.order.len() { w.order[at + 1] } else { NIL }
+        if cmd == 'z' || cmd == 'Z' {
+            rel = path_base
+            if prev_cmd == 'z' || prev_cmd == 'Z' { continue }
+        } else {
+            let sdata = first6(data)
+            if cmd == 's' {
+                let p = w.items[prev.to_u64()]
+                sdata = [
+                    from_end(p.args, p.n, 2) - from_end(p.args, p.n, 4)
+                    from_end(p.args, p.n, 1) - from_end(p.args, p.n, 3)
+                    data[0], data[1], data[2], data[3]
+                ]
+            }
+            if o.make_arcs && (cmd == 'c' || cmd == 's') && is_convex(sdata) {
+                if find_circle(sdata, r) is .Some(circle) {
+                    let radius = r.one(circle.radius)
+                    let angle = arc_angle(sdata, circle.center)
+                    let sweep = if sdata[5] * sdata[0] - sdata[4] * sdata[1] > 0.0 { 1.0 } else { 0.0 }
+                    let first = PathItem.of('a', 7, [radius, radius, 0.0, 0.0, sweep, sdata[4], sdata[5]])
+                    first.base = base
+                    first.coords = coords
+                    let second = first
+                    let has_second = false
+                    let rc: [f64; 2] = [circle.center[0] - sdata[4], circle.center[1] - sdata[5]]
+                    let has_prev = false
+                    let suffix: u64 = 0
+                    w.taken.clear()
+                    if prev_cmd == 'c' || prev_cmd == 'a' {
+                        let p = w.items[prev.to_u64()]
+                        let pd = first6(p.args)
+                        let fits = false
+                        if prev_cmd == 'c' {
+                            fits = is_convex(pd) && is_arc_prev(pd, circle, r)
+                        } else if p.curve != NIL {
+                            pd = w.curves[p.curve.to_u64()]
+                            fits = is_arc_prev(pd, circle, r)
+                        }
+                        if fits {
+                            w.taken.push(prev)
+                            first.base = p.base
+                            first.args[5] = first.coords[0] - first.base[0]
+                            first.args[6] = first.coords[1] - first.base[1]
+                            angle += arc_angle(pd, [pd[4] + circle.center[0], pd[5] + circle.center[1]])
+                            if angle > PI { first.args[3] = 1.0 }
+                            has_prev = true
+                        }
+                    }
+                    w.taken.push(id)
+                    let j = at
+                    loop {
+                        j += 1
+                        next = if j < w.order.len() { w.order[j] } else { NIL }
+                        if next == NIL { break }
+                        let nx = w.items[next.to_u64()]
+                        if nx.cmd != 'c' && nx.cmd != 's' { break }
+                        if nx.cmd == 's' {
+                            let before = w.items[w.order[j - 1].to_u64()]
+                            make_longhand(mut nx, before.args, before.n)
+                            let head = nx
+                            head.n = 2
+                            suffix = item_len(head, r, st, mut w.scratch)
+                        }
+                        let nd = first6(nx.args)
+                        if !is_convex(nd) || !is_arc(nd, Circle { center: rc, radius: circle.radius }, r) { break }
+                        angle += arc_angle(nd, rc)
+                        if angle - 2.0 * PI > 1e-3 { break }
+                        if angle > PI { first.args[3] = 1.0 }
+                        w.taken.push(next)
+                        if 2.0 * PI - angle > 1e-3 {
+                            first.coords = nx.coords
+                            first.args[5] = first.coords[0] - first.base[0]
+                            first.args[6] = first.coords[1] - first.base[1]
+                        } else {
+                            // A full circle needs two arcs.
+                            first.args[5] = 2.0 * (rc[0] - nd[4])
+                            first.args[6] = 2.0 * (rc[1] - nd[5])
+                            first.coords = [first.base[0] + first.args[5], first.base[1] + first.args[6]]
+                            second = PathItem.of('a', 7, [radius, radius, 0.0, 0.0, sweep, nx.coords[0] - first.coords[0], nx.coords[1] - first.coords[1]])
+                            second.coords = nx.coords
+                            second.base = first.coords
+                            has_second = true
+                            j += 1
+                            break
+                        }
+                        rc[0] -= nd[4]
+                        rc[1] -= nd[5]
+                    }
+                    let arcs = suffix + item_len(first, r, st, mut w.scratch)
+                    if has_second { arcs += item_len(second, r, st, mut w.scratch) }
+                    let curves: u64 = 0
+                    for t in 0..w.taken.len() {
+                        let c = w.items[w.taken[t].to_u64()]
+                        curves += item_len(c, r, st, mut w.scratch)
+                        if curves > arcs { break }
+                    }
+                    if arcs < curves {
+                        if j < w.order.len() {
+                            let k = w.order[j].to_u64()
+                            if w.items[k].cmd == 's' {
+                                let before = w.items[w.order[j - 1].to_u64()]
+                                let it = w.items[k]
+                                make_longhand(mut it, before.args, before.n)
+                                w.items[k] = it
+                            }
+                        }
+                        let taken = w.taken.len()
+                        let arc = first
+                        let have_arc = true
+                        let extra = has_second
+                        if has_prev {
+                            r.all(mut first.args, 7)
+                            let p = w.items[prev.to_u64()]
+                            rel[0] += first.args[5] - from_end(p.args, p.n, 2)
+                            rel[1] += first.args[6] - from_end(p.args, p.n, 1)
+                            p.cmd = 'a'
+                            p.n = 7
+                            p.args = first.args
+                            p.coords = first.coords
+                            w.items[prev.to_u64()] = p
+                            prev_cmd = 'a'
+                            base = first.coords
+                            arc = second
+                            have_arc = has_second
+                            extra = false
+                        }
+                        if taken == 1 {
+                            w.items[ii].curve = w.curves.len().to_u32()
+                            w.curves.push(sdata)
+                        } else {
+                            let gone = taken - 1 - (if has_prev { 1u64 } else { 0u64 })
+                            if gone > 0 {
+                                let from = at + 1
+                                if extra {
+                                    w.order[from] = w.items.len().to_u32()
+                                    w.items.push(second)
+                                    from += 1
+                                    gone -= 1
+                                }
+                                if gone > 0 {
+                                    for m in from + gone..w.order.len() { w.order[m - gone] = w.order[m] }
+                                    w.order.truncate(w.order.len() - gone)
+                                }
+                            }
+                        }
+                        if !have_arc { continue }
+                        cmd = 'a'
+                        n = 7
+                        data = arc.args
+                        coords = arc.coords
+                    }
+                }
+            }
+
+            // Round relative coordinates against the rounded position, so errors do not add up.
+            if r.on {
+                let len = n.to_u64()
+                match cmd {
+                    'M' => {}
+                    'h' => { data[0] += base[0] - rel[0] }
+                    'v' => { data[0] += base[1] - rel[1] }
+                    'a' => {
+                        data[5] += base[0] - rel[0]
+                        data[6] += base[1] - rel[1]
+                    }
+                    _ => {
+                        let dx = base[0] - rel[0]
+                        let dy = base[1] - rel[1]
+                        let i: u64 = 0
+                        while i < len {
+                            data[i] += dx
+                            data[i + 1] += dy
+                            i += 2
+                        }
+                    }
+                }
+                r.all(mut data, len)
+                if cmd == 'h' {
+                    rel[0] += data[0]
+                } else if cmd == 'v' {
+                    rel[1] += data[0]
+                } else {
+                    rel[0] += data[len - 2]
+                    rel[1] += data[len - 1]
+                }
+                rel[0] = r.one(rel[0])
+                rel[1] = r.one(rel[1])
+                if cmd == 'm' || cmd == 'M' { path_base = rel }
+            }
+
+            let sagitta = if cmd == 'a' { sagitta_of(data, error) } else { 0.0 / 0.0 }
+            if o.smart_arc_rounding && r.on && r.p > 0 && !sagitta.is_nan() {
+                let p = r.p
+                loop {
+                    let radius = to_fixed(data[0], p)
+                    let probe = data
+                    probe[0] = radius
+                    probe[1] = radius
+                    if !((sagitta - sagitta_of(probe, error)).abs() < error) { break }
+                    data = probe
+                    if p == 0 { break }
+                    p -= 1
+                }
+            }
+
+            let next_cmd: u8 = if next == NIL { 0 } else { w.items[next.to_u64()].cmd }
+            if o.straight_curves {
+                let line = false
+                if (cmd == 'c' && is_straight(data[..6], error)) || (cmd == 's' && is_straight(sdata, error)) {
+                    if next_cmd == 's' { fix_next(mut w, next, data, n) }
+                    line = true
+                } else if (cmd == 'q' && is_straight(data[..4], error)) || (cmd == 't' && prev_cmd != 'q' && prev_cmd != 't') {
+                    if cmd == 'q' && next_cmd == 't' { fix_next(mut w, next, data, n) }
+                    if cmd == 't' && next_cmd == 't' {
+                        let it = w.items[next.to_u64()]
+                        it.cmd = 'q'
+                        unshift2(mut it, (2.0 * coords[0] - base[0]) - coords[0], (2.0 * coords[1] - base[1]) - coords[1])
+                        w.items[next.to_u64()] = it
+                    }
+                    line = true
+                } else if cmd == 'a' && (data[0] == 0.0 || data[1] == 0.0 || sagitta < error) {
+                    line = true
+                }
+                if line {
+                    let len = n.to_u64()
+                    drop_first(mut data, len, len - 2)
+                    cmd = 'l'
+                    n = 2
+                }
+            }
+
+            if o.convert_to_q && cmd == 'c' {
+                let x1 = 0.75 * (base[0] + data[0]) - 0.25 * base[0]
+                let x2 = 0.75 * (base[0] + data[2]) - 0.25 * (base[0] + data[4])
+                if (x1 - x2).abs() < error * 2.0 {
+                    let y1 = 0.75 * (base[1] + data[1]) - 0.25 * base[1]
+                    let y2 = 0.75 * (base[1] + data[3]) - 0.25 * (base[1] + data[5])
+                    if (y1 - y2).abs() < error * 2.0 {
+                        let nd: [f64; 7] = [x1 + x2 - base[0], y1 + y2 - base[1], data[4], data[5], 0.0, 0.0, 0.0]
+                        r.all(mut nd, 4)
+                        if args_len(nd[..4], st, mut w.scratch) < args_len(data[..6], st, mut w.scratch) {
+                            if next != NIL && w.items[next.to_u64()].cmd == 's' { fix_next(mut w, next, data, n) }
+                            cmd = 'q'
+                            n = 4
+                            data = nd
+                        }
+                    }
+                }
+            }
+
+            if o.line_shorthands && cmd == 'l' {
+                if data[1] == 0.0 {
+                    cmd = 'h'
+                    n = 1
+                } else if data[0] == 0.0 {
+                    cmd = 'v'
+                    data[0] = data[1]
+                    n = 1
+                }
+            }
+
+            if o.collapse_repeated && !safe.marker_mid && (cmd == 'm' || cmd == 'h' || cmd == 'v') && prev != NIL && cmd == lower_cmd(prev_cmd) {
+                let p = prev.to_u64()
+                if cmd == 'm' || (w.items[p].args[0] >= 0.0) == (data[0] >= 0.0) {
+                    w.items[p].args[0] += data[0]
+                    if cmd == 'm' { w.items[p].args[1] += data[1] }
+                    w.items[p].coords = coords
+                    w.order[at] = prev
+                    continue
+                }
+            }
+
+            if o.curve_smooth_shorthands && prev != NIL {
+                let pa = w.items[prev.to_u64()].args
+                let smooth = false
+                if cmd == 'c' {
+                    if prev_cmd == 'c' {
+                        smooth = (data[0] - -(pa[2] - pa[4])).abs() < error && (data[1] - -(pa[3] - pa[5])).abs() < error
+                    } else if prev_cmd == 's' {
+                        smooth = (data[0] - -(pa[0] - pa[2])).abs() < error && (data[1] - -(pa[1] - pa[3])).abs() < error
+                    } else {
+                        smooth = data[0].abs() < error && data[1].abs() < error
+                    }
+                    if smooth {
+                        cmd = 's'
+                        drop_first(mut data, 6, 2)
+                        n = 4
+                    }
+                } else if cmd == 'q' {
+                    if prev_cmd == 'q' {
+                        smooth = (data[0] - (pa[2] - pa[0])).abs() < error && (data[1] - (pa[3] - pa[1])).abs() < error
+                    } else if prev_cmd == 't' {
+                        if q_control is .Some(q) {
+                            let guess = reflect(q, base)
+                            smooth = (guess[0] - (data[0] + base[0])).abs() < error && (guess[1] - (data[1] + base[1])).abs() < error
+                        }
+                    }
+                    if smooth {
+                        cmd = 't'
+                        drop_first(mut data, 4, 2)
+                        n = 2
+                    }
+                }
+            }
+
+            let first_draw = prev_cmd == 'm' || prev_cmd == 'M'
+            if o.remove_useless && (!safe.stroke || !first_draw || !safe.linecap) {
+                let useless = if cmd == 'a' { data[5] == 0.0 && data[6] == 0.0 } else { cmd != 'm' && cmd != 'M' && all_zero(data[..n.to_u64()]) }
+                if useless {
+                    w.order[at] = prev
+                    continue
+                }
+            }
+
+            if o.convert_to_z && (cmd == 'l' || cmd == 'h' || cmd == 'v') {
+                let nc: u8 = if next == NIL { 0 } else { w.items[next.to_u64()].cmd }
+                if (safe.use_z || nc == 'z' || nc == 'Z') && (path_base[0] - coords[0]).abs() < error && (path_base[1] - coords[1]).abs() < error {
+                    cmd = 'z'
+                    n = 0
+                }
+            }
+            w.items[ii].cmd = cmd
+            w.items[ii].n = n
+            w.items[ii].args = data
+            w.items[ii].base = base
+            w.items[ii].coords = coords
+        }
+        if (cmd == 'z' || cmd == 'Z') && o.remove_useless {
+            let first_draw = prev_cmd == 'm' || prev_cmd == 'M'
+            let ok = !safe.stroke || (if first_draw { !safe.linecap } else { safe.use_z })
+            if ok && (base[0] - coords[0]).abs() < error / 10.0 && (base[1] - coords[1]).abs() < error / 10.0 { continue }
+        }
+        q_prev = if cmd == 'q' {
+            .Some([data[0] + base[0], data[1] + base[1]])
+        } else if cmd == 't' {
+            if q_control is .Some(q) { .Some(reflect(q, base)) } else { .Some(coords) }
+        } else {
+            .None
+        }
+        prev = id
+        w.kept.push(id)
+    }
+}
+
+priv fn fix_next(mut w: PathWork, next: u32, data: [f64; 7], n: u8) {
+    let it = w.items[next.to_u64()]
+    make_longhand(mut it, data, n)
+    w.items[next.to_u64()] = it
+}
+
+/// Switches commands to absolute coordinates where that is shorter.
+priv fn to_mixed(mut w: PathWork, o: ConvertPathData, r: Rounding) {
+    let st = NumberStyle { leading_zero: o.leading_zero, negative_extra_space: o.negative_extra_space }
+    let prev = w.kept[0].to_u64()
+    for k in 1..w.kept.len() {
+        let i = w.kept[k].to_u64()
+        let it = w.items[i]
+        let cmd = it.cmd
+        if cmd == 'z' || cmd == 'Z' {
+            prev = i
+            continue
+        }
+        let n = it.n.to_u64()
+        let ab = it.args
+        let re = it.args
+        match cmd {
+            'h' => { ab[0] += it.base[0] }
+            'v' => { ab[0] += it.base[1] }
+            'a' => {
+                ab[5] += it.base[0]
+                ab[6] += it.base[1]
+            }
+            _ => {
+                let j: u64 = 0
+                while j < n {
+                    ab[j] += it.base[0]
+                    ab[j + 1] += it.base[1]
+                    j += 2
+                }
+            }
+        }
+        r.all(mut ab, n)
+        r.all(mut re, n)
+        let absolute = o.force_absolute_path
+        if !absolute {
+            let al = args_len(ab[..n], st, mut w.scratch)
+            let rl = args_len(re[..n], st, mut w.scratch)
+            if al < rl {
+                absolute = true
+                let p = w.items[prev]
+                if o.negative_extra_space && cmd == p.cmd && al == rl - 1 {
+                    let d = it.args[0]
+                    let tail = from_end(p.args, p.n, 1)
+                    if d < 0.0 || (d > 0.0 && d < 1.0 && !tail.is_nan() && is_fraction(tail)) { absolute = false }
+                }
+            }
+        }
+        if absolute {
+            w.items[i].cmd = cmd - 32
+            w.items[i].args = ab
+        }
+        prev = i
+    }
+}
+
+/// Runs the plugin over the document.
+pub fn convert_path_data(mut d: Doc, o: ConvertPathData, mut w: PathWork, mut cache: PathCache) {
+    if o.apply_transforms { apply_transforms(mut d, o.transform_precision, o.apply_transforms_stroked, mut cache) }
+    let sheet = collect_sheet(mut d)
+    let on = o.float_precision >= 0
+    let p: u32 = if on { o.float_precision.to_u32() } else { 0 }
+    let strong = on && p > 0 && p < 20
+    let r = Rounding {
+        on, p, strong
+        error: if on { js_to_fixed(1.0 / pow10(p), p) } else { 1e-2 }
+        arc_threshold: o.arc_threshold
+        arc_tolerance: o.arc_tolerance
+        low: pow10(if p > 0 { p - 1 } else { 0 })
+        mid: pow10(p)
+        high: pow10(p + 1)
+    }
+    let i: u32 = 0
+    loop {
+        i = next_in_tree(d, i, 0)
+        if i == NIL { break }
+        let node = d.node(i)
+        if node.kind != .Element || (name_flags(node.name) & EL_PATH) == 0 { continue }
+        let a = d.find_attr(i, N_D)
+        if a == NIL { continue }
+        cache.load(d, i, d.attrs[a.to_u64()].value, mut w.items)
+        if w.items.len() == 0 { continue }
+        let stroke = computed_style(d, mut sheet, i, N_STROKE)
+        let has_stroke = stroke.kind != .Missing && !stroke.is_static(d, b"none")
+        let has_linecap = false
+        let use_z = true
+        if has_stroke {
+            let cap = computed_style(d, mut sheet, i, N_STROKE_LINECAP)
+            has_linecap = cap.kind != .Missing && !cap.is_static(d, b"butt")
+            use_z = cap.is_static(d, b"round") && computed_style(d, mut sheet, i, N_STROKE_LINEJOIN).is_static(d, b"round")
+        }
+        let marker_mid = computed_style(d, mut sheet, i, N_MARKER_MID).kind != .Missing
+        let draws = false
+        w.order.clear()
+        for k in 0..w.items.len() {
+            w.order.push(k.to_u32())
+            let c = w.items[k].cmd
+            if c != 'm' && c != 'M' { draws = true }
+        }
+        to_relative(mut w.items)
+        filter_items(mut w, o, r, PathSafety { use_z, stroke: has_stroke, linecap: has_linecap, marker_mid })
+        if o.utilize_absolute { to_mixed(mut w, o, r) }
+        if draws && (d.find_attr(i, N_MARKER_START) != NIL || d.find_attr(i, N_MARKER_END) != NIL) {
+            let only_moves = true
+            for k in w.kept {
+                let c = w.items[k.to_u64()].cmd
+                if c != 'm' && c != 'M' { only_moves = false }
+            }
+            if only_moves {
+                w.kept.push(w.items.len().to_u32())
+                w.items.push(PathItem.of('z', 0, ZERO7))
+            }
+        }
+        let off = d.buf.len().to_u32()
+        push_path(mut d.buf, w.items, w.kept, p.to_i64(), o.no_space_after_flags)
+        d.attrs[a.to_u64()].value = Span { off, len: d.buf.len().to_u32() - off }
+        remember(mut w, i, p, mut cache)
+    }
+}
+
+/// Keeps the commands of a path in `cache` when its text lost some of their digits, or the curves
+/// its arcs came from.
+priv fn remember(mut w: PathWork, node: u32, p: u32, mut cache: PathCache) {
+    let exact = true
+    for k in w.kept {
+        let it = w.items[k.to_u64()]
+        if it.curve != NIL { exact = false }
+        for j in 0..it.n.to_u64() { if to_fixed(it.args[j], p) != it.args[j] { exact = false } }
+        if !exact { break }
+    }
+    if exact {
+        if cache.ranges.len() > 0 { let _ = cache.ranges.remove(node) }
+        return
+    }
+    let from = cache.items.len()
+    for k in w.kept { cache.items.push(w.items[k.to_u64()]) }
+    cache.ranges.insert(node, (from, cache.items.len()))
+}

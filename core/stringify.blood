@@ -1,0 +1,166 @@
+/// Writes a document back to text, byte for byte as SVGO's `stringifySvg` does.
+namespace fleam
+
+@derive(Copy, Eq)
+pub enum Eol { Lf, Crlf }
+
+/// SVGO's `js2svg` options.
+pub struct Js2Svg {
+    pub pretty: bool = false
+    /// Spaces per level; negative means one tab.
+    pub indent: i64 = 4
+    /// Overrides `indent` when not empty.
+    pub indent_text: str = ""
+    pub use_short_tags: bool = true
+    pub eol: Eol = .Lf
+    pub final_newline: bool = false
+}
+
+struct Writer {
+    pretty: bool
+    short: bool
+    eol: str
+    indent: str
+    /// The outermost open text element, where layout is off.
+    context: u32
+}
+
+/// Copies `s`, writing `&`, `<`, `>`, `"` (and `'` in text) as entities.
+priv fn push_escaped(mut out: std.bytes.Bytes, s: [u8], apos: bool) {
+    let from: u64 = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c > '>' || (c != '&' && c != '<' && c != '>' && c != '"' && !(apos && c == '\'')) {
+            i += 1
+            continue
+        }
+        out.push_bytes(s[from..i])
+        out.push_str(match c {
+            '&' => "&amp;"
+            '<' => "&lt;"
+            '>' => "&gt;"
+            '"' => "&quot;"
+            _ => "&apos;"
+        })
+        i += 1
+        from = i
+    }
+    out.push_bytes(s[from..n])
+}
+
+priv fn push_attrs(d: Doc, i: u32, mut out: std.bytes.Bytes) {
+    let a = d.node(i).attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        out.push_byte(' ')
+        out.push_bytes(d.names.text_of(r.name))
+        out.push_byte('=')
+        out.push_byte('"')
+        push_escaped(mut out, d.text(r.value), false)
+        out.push_byte('"')
+        a = r.next
+    }
+}
+
+@inline
+priv fn push_indent(w: Writer, level: u32, mut out: std.bytes.Bytes) {
+    if w.pretty && w.context == NIL {
+        for _ in 1..level { out.push_str(w.indent) }
+    }
+}
+
+priv fn push_children(d: Doc, parent: u32, mut w: Writer, level: u32, mut out: std.bytes.Bytes) {
+    let i = d.node(parent).first
+    while i != NIL {
+        let n = d.node(i)
+        match n.kind {
+            .Element => push_element(d, i, mut w, level, mut out)
+            .Text => {
+                push_indent(w, level, mut out)
+                push_escaped(mut out, d.text(n.text), true)
+                if w.context == NIL { out.push_str(w.eol) }
+            }
+            .Doctype => {
+                out.push_str("<!DOCTYPE")
+                out.push_bytes(d.text(n.text))
+                out.push_byte('>')
+                out.push_str(w.eol)
+            }
+            .Instruction => {
+                out.push_str("<?")
+                out.push_bytes(d.names.text_of(n.name))
+                out.push_byte(' ')
+                out.push_bytes(d.text(n.text))
+                out.push_str("?>")
+                out.push_str(w.eol)
+            }
+            .Comment => {
+                out.push_str("<!--")
+                out.push_bytes(d.text(n.text))
+                out.push_str("-->")
+                out.push_str(w.eol)
+            }
+            .Cdata => {
+                push_indent(w, level, mut out)
+                out.push_str("<![CDATA[")
+                out.push_bytes(d.text(n.text))
+                out.push_str("]]>")
+                out.push_str(w.eol)
+            }
+            .Root => {}
+        }
+        i = n.next
+    }
+}
+
+priv fn push_element(d: Doc, i: u32, mut w: Writer, level: u32, mut out: std.bytes.Bytes) {
+    let n = d.node(i)
+    push_indent(w, level, mut out)
+    out.push_byte('<')
+    out.push_bytes(d.names.text_of(n.name))
+    push_attrs(d, i, mut out)
+    if n.first == NIL {
+        if w.short {
+            out.push_str("/>")
+        } else {
+            out.push_byte('>')
+            out.push_str(w.eol)
+            out.push_str("</")
+            out.push_bytes(d.names.text_of(n.name))
+            out.push_byte('>')
+        }
+        out.push_str(w.eol)
+        return
+    }
+    let inside = w.context != NIL
+    let opens = !inside && (name_flags(n.name) & EL_TEXT) != 0
+    out.push_byte('>')
+    if opens { w.context = i }
+    if !inside && !opens { out.push_str(w.eol) }
+    push_children(d, i, mut w, level + 1, mut out)
+    if opens { w.context = NIL }
+    if !inside && !opens { push_indent(w, level, mut out) }
+    out.push_str("</")
+    out.push_bytes(d.names.text_of(n.name))
+    out.push_byte('>')
+    if !inside { out.push_str(w.eol) }
+}
+
+/// Appends the text of `d` to `out`.
+pub fn stringify(d: Doc, o: Js2Svg, mut out: std.bytes.Bytes) {
+    let start = out.len()
+    let eol: str = if o.eol is .Crlf { "\r\n" } else { "\n" }
+    let indent: str = ""
+    if o.indent_text.len() > 0 {
+        indent.push(o.indent_text)
+    } else if o.indent < 0 {
+        indent.push("\t")
+    } else {
+        for _ in 0..o.indent.to_u64() { indent.push(" ") }
+    }
+    let w = Writer { pretty: o.pretty, short: o.use_short_tags, eol: if o.pretty { eol.clone() } else { "" }, indent, context: NIL }
+    push_children(d, 0, mut w, 1, mut out)
+    if o.final_newline && out.len() > start && out.byte(out.len() - 1) != '\n' { out.push_str(eol) }
+}

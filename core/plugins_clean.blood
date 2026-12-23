@@ -1,0 +1,491 @@
+/// Plugins that remove or tidy nodes and attributes.
+namespace fleam
+
+pub fn remove_doctype(mut d: Doc) { remove_kind(mut d, .Doctype, NIL) }
+
+pub fn remove_xml_proc_inst(mut d: Doc) { remove_kind(mut d, .Instruction, N_XML) }
+
+pub fn remove_metadata(mut d: Doc) { remove_kind(mut d, .Element, N_METADATA) }
+
+/// Drops every node of `kind`, or only those called `name` unless it is `NIL`.
+priv fn remove_kind(mut d: Doc, kind: Kind, name: u32) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        let n = d.node(i)
+        if n.kind == kind && n.parent != NIL && (name == NIL || n.name == name) { d.detach(i) }
+    }
+}
+
+pub fn remove_deprecated_attrs(mut d: Doc, remove_unsafe: bool) {
+    let sheet = collect_sheet(mut d)
+    for i in 1u32..d.nodes.len().to_u32() {
+        let n = d.node(i)
+        if n.kind != .Element || n.attr == NIL { continue }
+        let row = elem_row(n.name)
+        if row == NIL { continue }
+        if (name_flags(n.name) & EL_CORE) != 0 && !selects_by_attr(sheet, N_XML_LANG) {
+            let x = d.attr(i, N_XML_LANG)
+            let l = d.attr(i, N_LANG)
+            if x is .Some(x) { if l is .Some(l) { if x.len > 0 && l.len > 0 { d.remove_attr(i, N_XML_LANG) } } }
+        }
+        let a = n.attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if row_deprecates(row, r.name, remove_unsafe) && !selects_by_attr(sheet, r.name) { d.remove_attr(i, r.name) }
+        }
+    }
+}
+
+priv fn in_list(list: str, value: [u8]) -> bool {
+    if value.len() == 0 { return false }
+    for s in list.split(" ") { if std.bytes.eq(s, value) { return true } }
+    false
+}
+
+/// `extra` holds more namespaces, separated by spaces.
+pub fn remove_editors_ns_data(mut d: Doc, extra: str) {
+    let prefixes: Vec<std.bytes.Bytes> = []
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind != .Element {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        if n.name == N_SVG {
+            let a = n.attr
+            while a != NIL {
+                let r = d.attrs[a.to_u64()]
+                a = r.next
+                let name = d.names.text_of(r.name)
+                if starts_with(name, b"xmlns:") && (in_list(EDITOR_NAMESPACES, d.text(r.value)) || in_list(extra, d.text(r.value))) {
+                    let p = std.bytes.Bytes.new()
+                    p.push_bytes(name[6..])
+                    prefixes.push(move p)
+                    d.remove_attr(i, r.name)
+                }
+            }
+        }
+        if prefixes.len() == 0 {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        let a = d.node(i).attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if has_prefix(prefixes, d.names.text_of(r.name)) { d.remove_attr(i, r.name) }
+        }
+        i = if has_prefix(prefixes, d.names.text_of(n.name)) { drop_node(mut d, i) } else { next_in_tree(d, i, 0) }
+    }
+}
+
+priv fn has_prefix(prefixes: [std.bytes.Bytes], name: [u8]) -> bool {
+    if prefix_of(name) is .Some(p) { for x in prefixes { if std.bytes.eq(x, name[..p.len.to_u64()]) { return true } } }
+    false
+}
+
+@derive(Copy)
+pub struct CleanupAttrs {
+    pub newlines: bool = true
+    pub trim: bool = true
+    pub spaces: bool = true
+}
+
+pub fn cleanup_attrs(mut d: Doc, o: CleanupAttrs, mut out: std.bytes.Bytes) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        if d.node(i).kind != .Element { continue }
+        let a = d.node(i).attr
+        while a != NIL {
+            let k = a.to_u64()
+            a = d.attrs[k].next
+            if !needs_cleanup(d.text(d.attrs[k].value)) { continue }
+            out.clear()
+            tidy_text(d.text(d.attrs[k].value), o, mut out)
+            if !std.bytes.eq(out, d.text(d.attrs[k].value)) { d.attrs[k].value = d.add_text(out) }
+        }
+    }
+}
+
+priv fn needs_cleanup(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    if js_space_at(s, 0) > 0 || s[s.len() - 1] <= 32 || s[s.len() - 1] >= 0x80 { return true }
+    let prev = false
+    for c in s {
+        if c < 32 || c == 0xc2 || (c >= 0xe1 && c <= 0xef) { return true }
+        if c == 32 && prev { return true }
+        prev = c == 32
+    }
+    false
+}
+
+priv fn tidy_text(s: [u8], o: CleanupAttrs, mut out: std.bytes.Bytes) {
+    let a = std.bytes.Bytes.new()
+    if o.newlines {
+        // A line break between two visible characters becomes a space, any other one goes away.
+        // A character can stand next to only one replaced break.
+        let i: u64 = 0
+        let used_to: u64 = 0
+        while i < s.len() {
+            let brk: u64 = if s[i] == '\n' { 1 } else if s[i] == '\r' && i + 1 < s.len() && s[i + 1] == '\n' { 2 } else { 0 }
+            if brk == 0 {
+                a.push_byte(s[i])
+                i += 1
+                continue
+            }
+            let e = i + brk
+            if i > used_to && !space_ends_at(s, i) && e < s.len() && js_space_at(s, e) == 0 {
+                a.push_byte(' ')
+                used_to = e + 1
+            }
+            i = e
+        }
+    } else {
+        a.push_bytes(s)
+    }
+    let t: [u8] = a
+    if o.trim { t = js_trim(t) }
+    if !o.spaces {
+        out.push_bytes(t)
+        return
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let k = js_space_at(t, i)
+        if k == 0 {
+            out.push_byte(t[i])
+            i += 1
+            continue
+        }
+        let e = i + k
+        let many = false
+        while e < t.len() {
+            let m = js_space_at(t, e)
+            if m == 0 { break }
+            many = true
+            e += m
+        }
+        if many { out.push_byte(' ') } else { out.push_bytes(t[i..e]) }
+        i = e
+    }
+}
+
+/// Is the character that ends just before `i` white space?
+priv fn space_ends_at(s: [u8], i: u64) -> bool { js_space_at(s, i - 1) == 1 || (i >= 2 && js_space_at(s, i - 2) == 2) || (i >= 3 && js_space_at(s, i - 3) == 3) }
+
+pub fn merge_styles(mut d: Doc) {
+    let first = NIL
+    let all = std.bytes.Bytes.new()
+    let css = std.bytes.Bytes.new()
+    let kind: Kind = .Text
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind == .Element && n.name == N_FOREIGNOBJECT {
+            i = after_subtree(d, i)
+            continue
+        }
+        if n.kind != .Element || n.name != N_STYLE || !is_css_type(d, i) {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        css.clear()
+        let c = n.first
+        while c != NIL {
+            let k = d.node(c)
+            if k.kind == .Cdata { kind = .Cdata }
+            if k.kind == .Text || k.kind == .Cdata { css.push_bytes(d.text(k.text)) }
+            c = k.next
+        }
+        if js_trim(css).len() == 0 {
+            i = drop_node(mut d, i)
+            continue
+        }
+        if d.attr(i, N_MEDIA) is .Some(m) {
+            all.push_str("@media ")
+            all.push_bytes(d.text(m))
+            all.push_byte('{')
+            all.push_bytes(css)
+            all.push_byte('}')
+            d.remove_attr(i, N_MEDIA)
+        } else {
+            all.push_bytes(css)
+        }
+        if first == NIL {
+            first = i
+            i = next_in_tree(d, i, 0)
+        } else {
+            i = drop_node(mut d, i)
+            d.nodes[first.to_u64()].first = NIL
+            d.nodes[first.to_u64()].last = NIL
+            let text = d.add_text(all)
+            let _ = d.append(first, kind, NIL, text)
+        }
+    }
+}
+
+pub fn is_css_type(d: Doc, i: u32) -> bool {
+    let .Some(t) = d.attr(i, N_TYPE) else { return true }
+    t.len == 0 || std.bytes.eq(d.text(t), b"text/css")
+}
+
+pub fn remove_useless_defs(mut d: Doc) {
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind != .Element || !(n.name == N_DEFS || ((name_flags(n.name) & EL_NON_RENDERING) != 0 && !has_attr(d, i, N_ID))) {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        let useful: Vec<u32> = []
+        collect_useful(d, i, mut useful)
+        if useful.len() == 0 {
+            i = drop_node(mut d, i)
+            continue
+        }
+        d.set_children(i, useful)
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+priv fn collect_useful(d: Doc, i: u32, mut out: Vec<u32>) {
+    let c = d.node(i).first
+    while c != NIL {
+        let n = d.node(c)
+        if n.kind == .Element { if n.name == N_STYLE || has_attr(d, c, N_ID) { out.push(c) } else { collect_useful(d, c, mut out) } }
+        c = n.next
+    }
+}
+
+pub fn remove_non_inheritable_group_attrs(mut d: Doc) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        if !is_named(d, i, N_G) { continue }
+        let a = d.node(i).attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if (name_flags(r.name) & (AT_PRESENTATION | AT_INHERITABLE | AT_NON_INHERITABLE_GROUP)) == AT_PRESENTATION { d.remove_attr(i, r.name) }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct RemoveEmptyText {
+    pub text: bool = true
+    pub tspan: bool = true
+    pub tref: bool = true
+}
+
+pub fn remove_empty_text(mut d: Doc, o: RemoveEmptyText) {
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        let gone = n.kind == .Element
+            && ((o.text && n.name == N_TEXT && n.first == NIL) || (o.tspan && n.name == N_TSPAN && n.first == NIL) || (o.tref && n.name == N_TREF && !has_attr(d, i, N_XLINK_HREF)))
+        i = if gone { drop_node(mut d, i) } else { next_in_tree(d, i, 0) }
+    }
+}
+
+pub fn remove_empty_attrs(mut d: Doc) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        if d.node(i).kind != .Element { continue }
+        let a = d.node(i).attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if r.value.len == 0 && (name_flags(r.name) & AT_CONDITIONAL) == 0 { d.remove_attr(i, r.name) }
+        }
+    }
+}
+
+pub fn remove_unused_ns(mut d: Doc) {
+    let top = d.node(0).first
+    while top != NIL {
+        if is_named(d, top, N_SVG) { unused_ns_in(mut d, top) }
+        top = d.node(top).next
+    }
+}
+
+priv fn unused_ns_in(mut d: Doc, top: u32) {
+    let unused: Vec<u32> = []
+    let a = d.node(top).attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        if starts_with(d.names.text_of(r.name), b"xmlns:") { unused.push(r.name) }
+        a = r.next
+    }
+    let i = top
+    while i != NIL && unused.len() > 0 {
+        let n = d.node(i)
+        if n.kind == .Element {
+            mark_used(d, n.name, mut unused)
+            let a = n.attr
+            while a != NIL {
+                mark_used(d, d.attrs[a.to_u64()].name, mut unused)
+                a = d.attrs[a.to_u64()].next
+            }
+        }
+        i = next_in_tree(d, i, top)
+    }
+    for name in unused { d.remove_attr(top, name) }
+}
+
+priv fn mark_used(d: Doc, name: u32, mut unused: Vec<u32>) {
+    // Generated names with a prefix are only `xlink:*`, `xml:*` and `xmlns:xlink`.
+    let t = d.names.text_of(name)
+    let .Some(p) = prefix_of(t) else { return }
+    let k: u64 = 0
+    while k < unused.len() {
+        if std.bytes.eq(d.names.text_of(unused[k])[6..], t[..p.len.to_u64()]) {
+            unused[k] = unused[unused.len() - 1]
+            unused.truncate(unused.len() - 1)
+        } else {
+            k += 1
+        }
+    }
+}
+
+pub fn remove_desc(mut d: Doc, remove_any: bool) {
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        let gone = false
+        if n.kind == .Element && n.name == N_DESC {
+            gone = remove_any || n.first == NIL
+            if !gone && d.node(n.first).kind == .Text {
+                let t = d.text(d.node(n.first).text)
+                gone = starts_with(t, b"Created with") || starts_with(t, b"Created using")
+            }
+        }
+        i = if gone { drop_node(mut d, i) } else { next_in_tree(d, i, 0) }
+    }
+}
+
+pub fn convert_ellipse_to_circle(mut d: Doc) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        if !is_named(d, i, N_ELLIPSE) { continue }
+        let zero = d.add_text(b"0")
+        let rx = d.attr(i, N_RX) ?? zero
+        let ry = d.attr(i, N_RY) ?? zero
+        if rx.len == 0 { rx = zero }
+        if ry.len == 0 { ry = zero }
+        let auto_x = std.bytes.eq(d.text(rx), b"auto")
+        if !auto_x && !std.bytes.eq(d.text(ry), b"auto") && !std.bytes.eq(d.text(rx), d.text(ry)) { continue }
+        d.nodes[i.to_u64()].name = N_CIRCLE
+        d.remove_attr(i, N_RX)
+        d.remove_attr(i, N_RY)
+        d.set_attr(i, N_R, if auto_x { ry } else { rx })
+    }
+}
+
+pub fn sort_defs_children(mut d: Doc) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        if !is_named(d, i, N_DEFS) { continue }
+        let kids: Vec<u32> = []
+        let count: Vec<(u32, u32)> = []
+        let c = d.node(i).first
+        while c != NIL {
+            let n = d.node(c)
+            kids.push(c)
+            if n.kind == .Element {
+                let seen = false
+                for k in 0..count.len() { if count[k].0 == n.name {
+                    count[k].1 += 1
+                    seen = true
+                } }
+                if !seen { count.push((n.name, 1)) }
+            }
+            c = n.next
+        }
+        if kids.len() < 2 { continue }
+        kids.sort_by { a, b => compare_defs(d, a, b, count) }
+        d.set_children(i, kids)
+    }
+}
+
+priv fn compare_defs(d: Doc, a: u32, b: u32, count: [(u32, u32)]) -> Ordering {
+    let x = d.node(a)
+    let y = d.node(b)
+    if x.kind != .Element || y.kind != .Element || x.name == y.name { return .Equal }
+    let fx: u32 = 0
+    let fy: u32 = 0
+    for c in count {
+        if c.0 == x.name { fx = c.1 }
+        if c.0 == y.name { fy = c.1 }
+    }
+    if fx != fy { return if fx > fy { .Less } else { .Greater } }
+    let s = d.names.text_of(x.name)
+    let t = d.names.text_of(y.name)
+    if s.len() != t.len() { return if s.len() > t.len() { .Less } else { .Greater } }
+    compare_bytes(t, s)
+}
+
+pub struct SortAttrs {
+    pub order: Vec<str>
+    pub xmlns_front: bool
+}
+
+pub fn SortAttrs.new() -> SortAttrs {
+    SortAttrs { order: ["id", "width", "height", "x", "x1", "x2", "y", "y1", "y2", "cx", "cy", "r", "fill", "stroke", "marker", "d", "points"], xmlns_front: true }
+}
+
+@derive(Copy)
+struct AttrRank { group: u32, place: u32, attr: u32 }
+
+pub fn sort_attrs(mut d: Doc, o: SortAttrs) {
+    let ranks: Vec<AttrRank> = []
+    // Ranks of the generated names, worked out on first use.
+    let known: Vec<u32> = Vec.filled(NAME_COUNT.to_u64(), NIL)
+    for i in 1u32..d.nodes.len().to_u32() {
+        if d.node(i).kind != .Element { continue }
+        ranks.clear()
+        let a = d.node(i).attr
+        while a != NIL {
+            let name = d.attrs[a.to_u64()].name
+            let r = if name < NAME_COUNT { known[name.to_u64()] } else { NIL }
+            if r == NIL {
+                r = attr_rank(d.names.text_of(name), o)
+                if name < NAME_COUNT { known[name.to_u64()] = r }
+            }
+            ranks.push(AttrRank { group: r >> 16, place: r & 0xffff, attr: a })
+            a = d.attrs[a.to_u64()].next
+        }
+        if ranks.len() < 2 { continue }
+        // Insertion sort: lists are short and often nearly sorted.
+        for k in 1..ranks.len() {
+            let x = ranks[k]
+            let j = k
+            while j > 0 && attr_before(d, x, ranks[j - 1]) {
+                ranks[j] = ranks[j - 1]
+                j -= 1
+            }
+            ranks[j] = x
+        }
+        d.nodes[i.to_u64()].attr = ranks[0].attr
+        for k in 0..ranks.len() { d.attrs[ranks[k].attr.to_u64()].next = if k + 1 < ranks.len() { ranks[k + 1].attr } else { NIL } }
+    }
+}
+
+priv fn attr_rank(name: [u8], o: SortAttrs) -> u32 {
+    let ns: u32 = 3
+    if o.xmlns_front && std.bytes.eq(name, b"xmlns") {
+        ns = 0
+    } else if o.xmlns_front && starts_with(name, b"xmlns:") {
+        ns = 1
+    } else if index_of(name, ':') < name.len() {
+        ns = 2
+    }
+    let part = name[..index_of(name, '-')]
+    let place: u32 = 0xffff
+    for k in 0..o.order.len() { if std.bytes.eq(o.order[k], part) {
+        place = k.to_u32()
+        break
+    } }
+    (ns << 16) | place
+}
+
+priv fn attr_before(d: Doc, a: AttrRank, b: AttrRank) -> bool {
+    if a.group != b.group { return a.group < b.group }
+    if a.place != b.place { return a.place < b.place }
+    compare_bytes(d.names.text_of(d.attrs[a.attr.to_u64()].name), d.names.text_of(d.attrs[b.attr.to_u64()].name)) == .Less
+}

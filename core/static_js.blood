@@ -1,0 +1,444 @@
+/// Reads the constant part of JavaScript: enough for a configuration file that only states values.
+/// Nothing runs; whatever would need to is refused with its place and the reason.
+namespace fleam
+
+pub enum Value {
+    Undefined
+    Null
+    Bool(bool)
+    Num(f64)
+    Text(str)
+    Pattern { source: str, flags: str }
+    List(Vec<Value>)
+    Record(Vec<Member>)
+}
+
+pub struct Member { pub key: str, pub value: Value }
+
+/// `at` is a byte offset in the source, or `NO_PLACE` when the text is fine but a value is not.
+pub struct ConfigError { pub message: str, pub at: u64 }
+
+pub const NO_PLACE: u64 = 0xffff_ffff_ffff
+
+priv struct JsReader { i: u64, names: Vec<Member> }
+
+priv fn refuse<T>(message: str, at: u64) -> T fails { ConfigError } { fail ConfigError { message: message.clone(), at } }
+
+priv const WITHOUT_RUNNING: str = "the configuration is read without running JavaScript, so only constant values work here"
+
+/// Refuses something only an engine could work out.
+priv fn needs_engine<T>(what: str, at: u64) -> T fails { ConfigError } { refuse("$what: $WITHOUT_RUNNING", at)? }
+
+priv fn js_blank(mut r: JsReader, s: [u8]) fails { ConfigError } {
+    while r.i < s.len() {
+        let n = js_space_at(s, r.i)
+        if n > 0 {
+            r.i += n
+        } else if s[r.i] == '/' && r.i + 1 < s.len() && s[r.i + 1] == '/' {
+            while r.i < s.len() && s[r.i] != '\n' { r.i += 1 }
+        } else if s[r.i] == '/' && r.i + 1 < s.len() && s[r.i + 1] == '*' {
+            let end = std.bytes.find(s, r.i + 2, s.len(), b"*/")
+            if end + 2 > s.len() { return refuse("unterminated comment", r.i)? }
+            r.i = end + 2
+        } else {
+            return
+        }
+    }
+}
+
+priv fn js_peek(r: JsReader, s: [u8]) -> u8 { if r.i < s.len() { s[r.i] } else { 0 } }
+
+priv fn js_name_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '$' || b >= 128 }
+
+/// The identifier at the cursor; empty when there is none.
+priv fn js_word(mut r: JsReader, s: [u8]) -> str {
+    let from = r.i
+    if r.i < s.len() && s[r.i] >= '0' && s[r.i] <= '9' { return "" }
+    while r.i < s.len() && js_name_byte(s[r.i]) { r.i += 1 }
+    std.text.from_utf8_lossy(s[from..r.i])
+}
+
+/// The value a configuration module exports.
+pub fn read_js_config(s: [u8]) -> Value fails { ConfigError } {
+    let r = JsReader { i: 0, names: [] }
+    let result: Option<Value> = .None
+    if s.len() >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf { r.i = 3 }
+    loop {
+        js_blank(mut r, s)?
+        if r.i >= s.len() { break }
+        let at = r.i
+        let c = s[at]
+        if c == ';' {
+            r.i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            // A directive such as 'use strict'.
+            let _ = js_string(mut r, s)?
+            continue
+        }
+        let word = js_word(mut r, s)
+        if word == "export" {
+            js_blank(mut r, s)?
+            let next = js_word(mut r, s)
+            if next == "default" {
+                result = .Some(js_value(mut r, s)?)
+                continue
+            }
+            word = next
+        }
+        if word == "const" || word == "let" || word == "var" {
+            js_constant(mut r, s)?
+        } else if word == "module" {
+            js_expect(mut r, s, '.', "module.exports = ...")?
+            js_blank(mut r, s)?
+            if js_word(mut r, s) != "exports" { return needs_engine("a statement that is not a constant or an export", at)? }
+            js_expect(mut r, s, '=', "module.exports = ...")?
+            result = .Some(js_value(mut r, s)?)
+        } else if word == "import" {
+            return needs_engine("import", at)?
+        } else if word == "function" || word == "async" || word == "class" {
+            return needs_engine("a function or class", at)?
+        } else {
+            return needs_engine("a statement that is not a constant or an export", at)?
+        }
+    }
+    if result is .Some(v) { return v }
+    refuse("nothing is exported: write `export default { ... }` or `module.exports = { ... }`", 0)?
+}
+
+/// One constant value alone, such as a JSON file or the text of a JavaScript literal.
+pub fn read_js_value(s: [u8]) -> Value fails { ConfigError } {
+    let r = JsReader { i: 0, names: [] }
+    let v = js_value(mut r, s)?
+    js_blank(mut r, s)?
+    if r.i < s.len() { return refuse("unexpected text after the configuration", r.i)? }
+    v
+}
+
+priv fn js_expect(mut r: JsReader, s: [u8], b: u8, what: str) fails { ConfigError } {
+    js_blank(mut r, s)?
+    if js_peek(r, s) != b || (b == '=' && r.i + 1 < s.len() && (s[r.i + 1] == '=' || s[r.i + 1] == '>')) { return refuse("expected $what", r.i)? }
+    r.i += 1
+}
+
+priv fn js_constant(mut r: JsReader, s: [u8]) fails { ConfigError } {
+    loop {
+        js_blank(mut r, s)?
+        let at = r.i
+        let key = js_word(mut r, s)
+        if key.len() == 0 { return needs_engine("destructuring", at)? }
+        js_expect(mut r, s, '=', "= and a value")?
+        let value = js_value(mut r, s)?
+        r.names.push(Member { key, value })
+        js_blank(mut r, s)?
+        if js_peek(r, s) != ',' { return }
+        r.i += 1
+    }
+}
+
+/// Is the `(` at the cursor the start of an arrow function?
+priv fn js_arrow_ahead(r: JsReader, s: [u8]) -> bool {
+    let depth: u64 = 0
+    let i = r.i
+    while i < s.len() {
+        if s[i] == '(' { depth += 1 }
+        if s[i] == ')' {
+            depth -= 1
+            if depth == 0 {
+                i += 1
+                while i < s.len() && css_space(s[i]) { i += 1 }
+                return i + 1 < s.len() && s[i] == '=' && s[i + 1] == '>'
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn js_value(mut r: JsReader, s: [u8]) -> Value fails { ConfigError } {
+    let v = js_primary(mut r, s)?
+    js_blank(mut r, s)?
+    let b = js_peek(r, s)
+    if b == '=' && r.i + 1 < s.len() && s[r.i + 1] == '>' { return needs_engine("a function", r.i)? }
+    if b == '(' { return needs_engine("a call", r.i)? }
+    if b == '.' || b == '[' { return needs_engine("reading a member of a value", r.i)? }
+    for x in b"+-*/%&|^<>=?`" { if x == b { return needs_engine("an operator", r.i)? } }
+    v
+}
+
+priv fn js_primary(mut r: JsReader, s: [u8]) -> Value fails { ConfigError } {
+    js_blank(mut r, s)?
+    if r.i >= s.len() { return refuse("expected a value", r.i)? }
+    let at = r.i
+    let b = s[at]
+    match b {
+        '{' => return js_object(mut r, s)?
+        '[' => return js_array(mut r, s)?
+        '"' => return .Text(js_string(mut r, s)?)
+        '\'' => return .Text(js_string(mut r, s)?)
+        '`' => return .Text(js_string(mut r, s)?)
+        '/' => return js_pattern(mut r, s)?
+        '(' => {
+            if js_arrow_ahead(r, s) { return needs_engine("a function", at)? }
+            r.i += 1
+            let v = js_value(mut r, s)?
+            js_expect(mut r, s, ')', ")")?
+            return v
+        }
+        '-' => {
+            r.i += 1
+            if js_primary(mut r, s)? is .Num(n) { return .Num(-n) }
+            return needs_engine("an operator", at)?
+        }
+        '+' => {
+            r.i += 1
+            if js_primary(mut r, s)? is .Num(n) { return .Num(n) }
+            return needs_engine("an operator", at)?
+        }
+        '!' => {
+            r.i += 1
+            let v = js_primary(mut r, s)?
+            return .Bool(!v.truthy())
+        }
+        _ => {}
+    }
+    if (b >= '0' && b <= '9') || b == '.' {
+        while r.i < s.len() && (js_name_byte(s[r.i]) || s[r.i] == '.' || ((s[r.i] == '-' || s[r.i] == '+') && (s[r.i - 1] | 32) == 'e' && !(s[at] == '0' && at + 1 < s.len() && (s[at + 1] | 32) == 'x'))) { r.i += 1 }
+        let digits = std.bytes.Bytes.new()
+        for x in s[at..r.i] { if x != '_' { digits.push_byte(x) } }
+        let n = js_number(digits)
+        if n != n { return refuse("this number cannot be read", at)? }
+        return .Num(n)
+    }
+    let word = js_word(mut r, s)
+    match word {
+        "" => return refuse("expected a value", at)?
+        "true" => return .Bool(true)
+        "false" => return .Bool(false)
+        "null" => return .Null
+        "undefined" => return .Undefined
+        "Infinity" => return .Num(1.0 / 0.0)
+        _ => {}
+    }
+    for k in 0..r.names.len() { if r.names[k].key == word { return r.names[k].value.clone() } }
+    if word == "function" || word == "async" || word == "class" { return needs_engine("a function", at)? }
+    if word == "RegExp" || word == "new" { return needs_engine("`$word` (write the regular expression between slashes instead)", at)? }
+    needs_engine("`$word`, which is not a constant this file defines above", at)?
+}
+
+/// `value.key`, or a new member at the end; a repeated key keeps its place.
+priv fn put_member(mut list: Vec<Member>, key: str, value: Value) {
+    for k in 0..list.len() {
+        if list[k].key == key {
+            list[k].value = value.clone()
+            return
+        }
+    }
+    list.push(Member { key: key.clone(), value: value.clone() })
+}
+
+priv fn js_object(mut r: JsReader, s: [u8]) -> Value fails { ConfigError } {
+    r.i += 1
+    let list: Vec<Member> = []
+    loop {
+        js_blank(mut r, s)?
+        let at = r.i
+        let b = js_peek(r, s)
+        if b == '}' {
+            r.i += 1
+            return .Record(list)
+        }
+        if b == '.' && at + 2 < s.len() && s[at + 1] == '.' && s[at + 2] == '.' {
+            r.i += 3
+            match js_value(mut r, s)? {
+                .Record(more) => for m in more { put_member(mut list, m.key, m.value) }
+                .Undefined => {}
+                .Null => {}
+                _ => return needs_engine("spreading something that is not an object", at)?
+            }
+        } else {
+            let key = ""
+            let named = false
+            if b == '"' || b == '\'' {
+                key = js_string(mut r, s)?
+            } else if b >= '0' && b <= '9' {
+                while r.i < s.len() && js_name_byte(s[r.i]) { r.i += 1 }
+                key = std.text.from_utf8_lossy(s[at..r.i])
+            } else if b == '[' {
+                return needs_engine("a computed key", at)?
+            } else {
+                key = js_word(mut r, s)
+                named = true
+            }
+            if key.len() == 0 && named { return refuse("expected a key or }", at)? }
+            js_blank(mut r, s)?
+            let c = js_peek(r, s)
+            if c == ':' {
+                r.i += 1
+                let v = js_value(mut r, s)?
+                put_member(mut list, key, v)
+            } else if c == '(' || (named && js_name_byte(c)) {
+                return needs_engine("a function (`$key`)", at)?
+            } else if named && (c == ',' || c == '}') {
+                let found = false
+                for k in 0..r.names.len() {
+                    if r.names[k].key == key && !found {
+                        let v = r.names[k].value.clone()
+                        put_member(mut list, key, v)
+                        found = true
+                    }
+                }
+                if !found { return needs_engine("`$key`, which is not a constant this file defines above", at)? }
+            } else {
+                return refuse("expected : after the key", r.i)?
+            }
+        }
+        js_blank(mut r, s)?
+        let c = js_peek(r, s)
+        if c == ',' { r.i += 1 } else if c != '}' { return refuse("expected , or }", r.i)? }
+    }
+}
+
+priv fn js_array(mut r: JsReader, s: [u8]) -> Value fails { ConfigError } {
+    r.i += 1
+    let list: Vec<Value> = []
+    loop {
+        js_blank(mut r, s)?
+        let at = r.i
+        let b = js_peek(r, s)
+        if b == ']' {
+            r.i += 1
+            return .List(list)
+        }
+        if b == ',' {
+            r.i += 1
+            list.push(.Undefined)
+            continue
+        }
+        if b == '.' && at + 2 < s.len() && s[at + 1] == '.' && s[at + 2] == '.' {
+            r.i += 3
+            match js_value(mut r, s)? {
+                .List(more) => for v in more { list.push(v.clone()) }
+                _ => return needs_engine("spreading something that is not an array", at)?
+            }
+        } else {
+            let v = js_value(mut r, s)?
+            list.push(move v)
+        }
+        js_blank(mut r, s)?
+        let c = js_peek(r, s)
+        if c == ',' { r.i += 1 } else if c != ']' { return refuse("expected , or ]", r.i)? }
+    }
+}
+
+priv fn js_hex(s: [u8], from: u64, n: u64) -> Option<u32> {
+    if from + n > s.len() || n == 0 || n > 6 { return .None }
+    let v: u32 = 0
+    for k in from..from + n {
+        let .Some(x) = hex_scalar(s[k].to_u32()) else { return .None }
+        v = v * 16 + x
+    }
+    .Some(v)
+}
+
+priv fn js_string(mut r: JsReader, s: [u8]) -> str fails { ConfigError } {
+    let at = r.i
+    let quote = s[at]
+    let out = std.bytes.Bytes.new()
+    // The first half of a pair of \u escapes.
+    let high: u32 = 0
+    r.i += 1
+    loop {
+        if r.i >= s.len() || (quote != '`' && s[r.i] == '\n') { return refuse("unterminated string", at)? }
+        let b = s[r.i]
+        r.i += 1
+        if b == quote { return std.text.from_utf8_lossy(out) }
+        if quote == '`' && b == '$' && js_peek(r, s) == '{' { return needs_engine("a template with an expression", r.i - 1)? }
+        if b != '\\' {
+            out.push_byte(b)
+            continue
+        }
+        if r.i >= s.len() { return refuse("unterminated string", at)? }
+        let e = s[r.i]
+        r.i += 1
+        match e {
+            'n' => out.push_byte(10)
+            'r' => out.push_byte(13)
+            't' => out.push_byte(9)
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'v' => out.push_byte(11)
+            '0' => out.push_byte(0)
+            '\n' => {}
+            'x' => {
+                let .Some(v) = js_hex(s, r.i, 2) else { return refuse("this escape cannot be read", r.i - 2)? }
+                r.i += 2
+                let _ = out.push_scalar(v)
+            }
+            'u' => {
+                let v: u32 = 0
+                if js_peek(r, s) == '{' {
+                    let end = r.i + 1
+                    while end < s.len() && s[end] != '}' { end += 1 }
+                    let .Some(x) = js_hex(s, r.i + 1, end - r.i - 1) else { return refuse("this escape cannot be read", r.i - 2)? }
+                    v = x
+                    r.i = end + 1
+                } else {
+                    let .Some(x) = js_hex(s, r.i, 4) else { return refuse("this escape cannot be read", r.i - 2)? }
+                    v = x
+                    r.i += 4
+                }
+                if v >= 0xd800 && v < 0xdc00 {
+                    high = v
+                    continue
+                }
+                if v >= 0xdc00 && v < 0xe000 { v = if high > 0 { 0x10000 + ((high - 0xd800) << 10) + (v - 0xdc00) } else { 0xfffd } }
+                if v > 0x10ffff { return refuse("this escape cannot be read", r.i)? }
+                high = 0
+                let _ = out.push_scalar(v)
+            }
+            _ => out.push_byte(e)
+        }
+    }
+}
+
+priv fn js_pattern(mut r: JsReader, s: [u8]) -> Value fails { ConfigError } {
+    let at = r.i
+    let class = false
+    r.i += 1
+    loop {
+        if r.i >= s.len() || s[r.i] == '\n' { return refuse("unterminated regular expression", at)? }
+        let b = s[r.i]
+        if b == '/' && !class { break }
+        if b == '\\' { r.i += 1 }
+        if b == '[' { class = true }
+        if b == ']' { class = false }
+        r.i += 1
+    }
+    let source = std.text.from_utf8_lossy(s[at + 1..r.i])
+    r.i += 1
+    let flags = js_word(mut r, s)
+    .Pattern { source, flags }
+}
+
+/// JavaScript's idea of true.
+pub fn Value.truthy(v: Value) -> bool {
+    match v {
+        .Undefined => false
+        .Null => false
+        .Bool(b) => b
+        .Num(n) => n == n && n != 0.0
+        .Text(t) => t.len() > 0
+        _ => true
+    }
+}
+
+/// The member `key`; `Undefined` counts as missing.
+pub fn member_at(list: Vec<Member>, key: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for k in 0..list.len() {
+        if list[k].key == key { found = if list[k].value is .Undefined { .None } else { .Some(k) } }
+    }
+    found
+}

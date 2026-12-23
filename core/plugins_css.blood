@@ -1,0 +1,726 @@
+/// Plugins that rewrite style sheets and `style` attributes.
+namespace fleam
+
+/// A parser and a writer that follow css-tree 3, and a minifier that follows csso.
+pub struct CssTools {
+    pub c: Css
+    pub o: CssOut
+    pub mini: CssMinifier
+}
+
+pub fn CssTools.new() -> CssTools { CssTools { c: Css.new(true), o: CssOut.new(true), mini: CssMinifier.new() } }
+
+// ---- cleanupEnableBackground -------------------------------------------------------------------
+
+/// The value `new 0 0 w h` can be written shorter when w and h are the element's own size: `None`
+/// drops it.
+priv fn shorter_background(v: [u8], name: u32, w: [u8], h: [u8]) -> Option<bool> {
+    let i = eat_word(v, 0, b"new")
+    i = eat_word(v, i, b"0")
+    i = eat_word(v, i, b"0")
+    i = eat_word(v, i, w)
+    i = eat_word(v, i, h)
+    if i != v.len() + 1 || !is_plain_number(w) || !is_plain_number(h) { return .Some(false) }
+    if name == N_SVG { .None } else { .Some(true) }
+}
+
+/// The offset after `word` at `i` and one space or the end; past every offset when it is not there.
+priv fn eat_word(v: [u8], i: u64, word: [u8]) -> u64 {
+    let e = i + word.len()
+    if e > v.len() || !std.bytes.eq(v[i..e], word) { return v.len() + 2 }
+    if e < v.len() && !css_space(v[e]) { return v.len() + 2 }
+    e + 1
+}
+
+priv fn is_plain_number(s: [u8]) -> bool { s.len() > 0 && s[s.len() - 1] != '.' && skip_css_number(s, 0, s.len()) == s.len() }
+
+pub fn cleanup_enable_background(mut d: Doc, mut t: CssTools) {
+    let filtered = false
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if is_named(d, i, N_FILTER) { filtered = true }
+        i = next_in_tree(d, i, 0)
+    }
+    t.c.values = true
+    i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if d.node(i).kind == .Element && d.node(i).attr != NIL { clean_background(mut d, mut t, i, filtered) }
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+priv fn clean_background(mut d: Doc, mut t: CssTools, i: u32, filtered: bool) {
+    let name = d.node(i).name
+    let style = d.attr(i, N_STYLE)
+    let list = NIL
+    let found = NIL
+    if style is .Some(s) {
+        t.c.reset()
+        list = t.c.parse_style(d.text(s))
+        let k = t.c.node(list).first
+        while k != NIL {
+            let next = t.c.node(k).next
+            if t.c.node(k).kind == .Declaration && std.bytes.eq(t.c.name(k), b"enable-background") {
+                if found != NIL { t.c.remove(found) }
+                found = k
+            }
+            k = next
+        }
+    }
+    let sized = (name == N_SVG || name == N_MASK || name == N_PATTERN) && has_attr(d, i, N_WIDTH) && has_attr(d, i, N_HEIGHT)
+    if !filtered {
+        d.remove_attr(i, N_ENABLE_BACKGROUND)
+        if found != NIL { t.c.remove(found) }
+    } else if sized {
+        let w = d.attr(i, N_WIDTH) ?? Span { off: 0, len: 0 }
+        let h = d.attr(i, N_HEIGHT) ?? Span { off: 0, len: 0 }
+        if d.attr(i, N_ENABLE_BACKGROUND) is .Some(v) {
+            let short = shorter_background(d.text(v), name, d.text(w), d.text(h))
+            if short is .Some(yes) {
+                if yes {
+                    let s = d.add_text(b"new")
+                    d.set_attr(i, N_ENABLE_BACKGROUND, s)
+                }
+                if v.len == 0 { d.remove_attr(i, N_ENABLE_BACKGROUND) }
+            } else {
+                d.remove_attr(i, N_ENABLE_BACKGROUND)
+            }
+        }
+        if found != NIL {
+            let value = t.c.node(found).a
+            write_css(t.c, mut t.o, value)
+            let short = shorter_background(t.o.text, name, d.text(w), d.text(h))
+            if short is .Some(yes) {
+                if yes {
+                    let s = t.c.add_text(b"new")
+                    let r = t.c.add(.Raw, s)
+                    t.c.nodes[found.to_u64()].a = r
+                }
+            } else {
+                t.c.remove(found)
+            }
+        }
+    }
+    if style is .Some(s) {
+        if t.c.node(list).first == NIL {
+            d.remove_attr(i, N_STYLE)
+            return
+        }
+        write_css(t.c, mut t.o, list)
+        if !std.bytes.eq(t.o.text, d.text(s)) {
+            let v = d.add_text(t.o.text)
+            d.set_attr(i, N_STYLE, v)
+        }
+    }
+}
+
+// ---- matching ----------------------------------------------------------------------------------
+
+/// Is this a selector css-select knows can match nothing?
+priv fn is_dead(c: Css, s: u32) -> bool {
+    let i = c.node(s).first
+    while i != NIL {
+        let n = c.node(i)
+        if n.kind == .PseudoClass && !n.parens && has_word(" hover visited active link ", c.text(n.text)) { return true }
+        if n.kind == .PseudoClass && n.parens && n.first != NIL && c.node(n.first).kind == .SelectorList {
+            // `:not(*)` is as hopeless.
+            let inverse = eq_ignore_case(c.text(n.text), b"not")
+            let k = c.node(n.first).first
+            while k != NIL {
+                let one = c.node(k).first
+                if inverse && one != NIL && c.node(one).next == NIL && c.node(one).kind == .TypeSelector && std.bytes.eq(c.name(one), b"*") { return true }
+                k = c.node(k).next
+            }
+        }
+        i = n.next
+    }
+    false
+}
+
+/// Can this matcher tell what a selector selects? SVGO skips the ones css-select throws on, which
+/// takes in those that can match nothing.
+priv fn can_match(c: Css, s: u32) -> bool {
+    let i = c.node(s).first
+    if i == NIL { return false }
+    let joined = true
+    let typed = false
+    while i != NIL {
+        let n = c.node(i)
+        if n.kind == .TypeSelector { typed = !std.bytes.eq(c.text(n.text), b"*") } else if n.kind == .IdSelector || n.kind == .AttributeSelector { typed = true }
+        if n.kind == .Combinator { typed = false }
+        // css-select reads the text of an empty element's children and throws on text, such as that
+        // of a style element, unless a tag name, an id or an attribute keeps it away.
+        if n.kind == .PseudoClass && std.bytes.eq(c.text(n.text), b"empty") && !typed { return false }
+        match n.kind {
+            .TypeSelector => if index_of(c.text(n.text), '|') < n.text.len.to_u64() { return false }
+            .AttributeSelector => if index_of(c.text(n.text), '|') < n.text.len.to_u64() { return false }
+            .IdSelector => {}
+            .ClassSelector => {}
+            .Combinator => {
+                // Nothing to the left, or to the right, of the combinator.
+                if joined || n.next == NIL { return false }
+                let b = c.text(n.text)[0]
+                if n.text.len != 1 || b == '/' { return false }
+            }
+            .PseudoClass => {
+                let p = c.text(n.text)
+                if n.parens {
+                    if n.first == NIL { return false }
+                    let kid = c.node(n.first)
+                    if kid.kind == .Nth {
+                        if kid.b != NIL { return false }
+                    } else if kid.kind == .SelectorList && !eq_ignore_case(p, b"has") && !eq_ignore_case(p, b"-webkit-any") && !eq_ignore_case(p, b"-moz-any") {
+                        let k = kid.first
+                        let alive = false
+                        while k != NIL {
+                            if is_dead(c, k) { k = c.node(k).next; continue }
+                            alive = true
+                            if !can_match(c, k) { return false }
+                            k = c.node(k).next
+                        }
+                        if !alive { return false }
+                    } else {
+                        return false
+                    }
+                } else if !has_word(" first-child last-child only-child first-of-type last-of-type only-of-type empty root any-link ", p) {
+                    return false
+                }
+            }
+            _ => return false
+        }
+        joined = n.kind == .Combinator
+        i = n.next
+    }
+    true
+}
+
+priv fn parent_element(d: Doc, i: u32) -> u32 {
+    let p = d.node(i).parent
+    if p != NIL && d.node(p).kind == .Element { p } else { NIL }
+}
+
+priv fn sibling(d: Doc, i: u32, back: bool, name: u32) -> u32 {
+    let k = if back { d.node(i).prev } else { d.node(i).next }
+    while k != NIL {
+        let n = d.node(k)
+        if n.kind == .Element && (name == NIL || n.name == name) { return k }
+        k = if back { n.prev } else { n.next }
+    }
+    NIL
+}
+
+/// Is `at`, counted from 1, among the positions `an+b`?
+priv fn in_steps(c: Css, nth: u32, at: i64) -> bool {
+    let v = c.node(c.node(nth).a)
+    let a: i64 = 2
+    let b: i64 = 0
+    if v.kind == .AnPlusB {
+        a = if v.text.off == NO_SPAN.off { 0 } else { js_number(c.text(v.text)).to_i64() }
+        b = if v.more.off == NO_SPAN.off { 0 } else { js_number(c.text(v.more)).to_i64() }
+    } else if eq_ignore_case(c.text(v.text), b"odd") {
+        b = 1
+    }
+    let r = at - b
+    if a == 0 { r == 0 } else { r % a == 0 && r / a >= 0 }
+}
+
+priv fn matches_pseudo(d: Doc, c: Css, p: u32, i: u32) -> bool {
+    let n = c.node(p)
+    let s = c.text(n.text)
+    let own = d.node(i).name
+    if n.parens {
+        let kid = c.node(n.first)
+        if kid.kind == .Nth {
+            let back = !(eq_ignore_case(s, b"nth-last-child") || eq_ignore_case(s, b"nth-last-of-type"))
+            let name = if eq_ignore_case(s, b"nth-of-type") || eq_ignore_case(s, b"nth-last-of-type") { own } else { NIL }
+            let at: i64 = 1
+            let k = sibling(d, i, back, name)
+            while k != NIL {
+                at += 1
+                k = sibling(d, k, back, name)
+            }
+            return in_steps(c, n.first, at)
+        }
+        let any = false
+        let k = kid.first
+        while k != NIL {
+            if matches_css(d, c, k, i) { any = true }
+            k = c.node(k).next
+        }
+        return any != eq_ignore_case(s, b"not")
+    }
+    if std.bytes.eq(s, b"root") { return parent_element(d, i) == NIL }
+    if std.bytes.eq(s, b"first-child") { return sibling(d, i, true, NIL) == NIL }
+    if std.bytes.eq(s, b"last-child") { return sibling(d, i, false, NIL) == NIL }
+    if std.bytes.eq(s, b"only-child") { return sibling(d, i, true, NIL) == NIL && sibling(d, i, false, NIL) == NIL }
+    if std.bytes.eq(s, b"first-of-type") { return sibling(d, i, true, own) == NIL }
+    if std.bytes.eq(s, b"last-of-type") { return sibling(d, i, false, own) == NIL }
+    if std.bytes.eq(s, b"only-of-type") { return sibling(d, i, true, own) == NIL && sibling(d, i, false, own) == NIL }
+    if std.bytes.eq(s, b"empty") { return d.node(i).first == NIL }
+    if std.bytes.eq(s, b"any-link") { return own == N_A && has_attr(d, i, N_HREF) }
+    // Nothing is hovered, active or visited in a file.
+    false
+}
+
+/// The text of an identifier with its escapes resolved.
+priv fn matches_text(c: Css, s: Span, have: [u8], op: AttrTest, ignore_case: bool) -> bool {
+    let want = c.text(s)
+    if index_of(want, '\\') == want.len() { return test_attr(have, want, op, ignore_case) }
+    let t = std.bytes.Bytes.new()
+    decode_css(want, 0, want.len(), mut t)
+    test_attr(have, t, op, ignore_case)
+}
+
+priv fn matches_part(d: Doc, c: Css, p: u32, i: u32) -> bool {
+    let n = c.node(p)
+    match n.kind {
+        .TypeSelector => std.bytes.eq(c.text(n.text), b"*") || std.bytes.eq(d.names.text_of(d.node(i).name), c.text(n.text))
+        .IdSelector => {
+            let .Some(v) = d.attr(i, N_ID) else { return false }
+            matches_text(c, n.text, d.text(v), .Equals, false)
+        }
+        .ClassSelector => {
+            let .Some(v) = d.attr(i, N_CLASS) else { return false }
+            matches_text(c, n.text, d.text(v), .Word, false)
+        }
+        .AttributeSelector => {
+            let id = d.names.find(c.text(n.text))
+            if id == NIL { return false }
+            let .Some(v) = d.attr(i, id) else { return false }
+            if n.a == NIL { return true }
+            let op: AttrTest = match c.text(n.more)[0] {
+                '=' => .Equals
+                '~' => .Word
+                '|' => .Dash
+                '^' => .Prefix
+                '$' => .Suffix
+                _ => .Contains
+            }
+            let ignore_case = n.b != NIL && eq_ignore_case(c.name(n.b), b"i")
+            if c.node(n.a).kind == .String { return test_attr(d.text(v), c.name(n.a), op, ignore_case) }
+            matches_text(c, c.node(n.a).text, d.text(v), op, ignore_case)
+        }
+        .PseudoClass => matches_pseudo(d, c, p, i)
+        _ => false
+    }
+}
+
+/// Does selector `s`, which `can_match` accepts, select element `i`?
+priv fn matches_css(d: Doc, c: Css, s: u32, i: u32) -> bool { matches_until(d, c, c.node(s).last, i) }
+
+/// Matches the parts up to `last` against `i`.
+priv fn matches_until(d: Doc, c: Css, last: u32, i: u32) -> bool {
+    let p = last
+    while p != NIL && c.node(p).kind != .Combinator {
+        if !matches_part(d, c, p, i) { return false }
+        p = c.node(p).prev
+    }
+    if p == NIL { return true }
+    let b = c.text(c.node(p).text)[0]
+    let rest = c.node(p).prev
+    let up = b != '+' && b != '~'
+    let k = if up { parent_element(d, i) } else { sibling(d, i, true, NIL) }
+    while k != NIL {
+        if matches_until(d, c, rest, k) { return true }
+        if b == '>' || b == '+' { return false }
+        k = if up { parent_element(d, k) } else { sibling(d, k, true, NIL) }
+    }
+    false
+}
+
+// ---- inlineStyles ------------------------------------------------------------------------------
+
+pub struct InlineStyles {
+    pub only_matched_once: bool = true
+    pub remove_matched_selectors: bool = true
+    /// Media queries whose rules may be inlined; the empty one stands for no query at all.
+    pub use_mqs: Vec<str>
+    /// Pseudo-classes and elements a selector may have, and loses.
+    pub use_pseudos: Vec<str>
+}
+
+pub fn InlineStyles.new() -> InlineStyles { InlineStyles { use_mqs: ["", "screen"], use_pseudos: [""] } }
+
+@derive(Copy)
+struct InlineSheet { style: u32, sheet: u32 }
+
+@derive(Copy)
+struct InlineSelector { node: u32, rule: u32, spec: [u32; 3], from: u32, to: u32 }
+
+struct Inliner {
+    sheets: Vec<InlineSheet>
+    selectors: Vec<InlineSelector>
+    matched: Vec<u32>
+}
+
+priv fn holds(list: Vec<str>, s: [u8]) -> bool {
+    for t in list { if std.bytes.eq(t, s) { return true } }
+    false
+}
+
+/// Notes the selectors of the rules under `list` whose media query may be inlined.
+priv fn collect_selectors(mut t: CssTools, mut w: Inliner, list: u32, allowed: bool, o: InlineStyles) {
+    let i = t.c.node(list).first
+    while i != NIL {
+        let n = t.c.node(i)
+        if n.kind == .Atrule && n.b != NIL {
+            t.o.clear()
+            t.o.text.push_bytes(t.c.text(n.text))
+            if n.a != NIL {
+                let name = std.bytes.Bytes.new()
+                name.push_bytes(t.c.text(n.text))
+                write_css(t.c, mut t.o, n.a)
+                name.push_byte(' ')
+                name.push_bytes(t.o.text)
+                t.o.clear()
+                t.o.text.push_bytes(name)
+            }
+            let ok = holds(o.use_mqs, t.o.text)
+            collect_selectors(mut t, mut w, n.b, ok, o)
+        } else if n.kind == .Rule {
+            if allowed && t.c.node(n.a).kind == .SelectorList {
+                let s = t.c.node(n.a).first
+                while s != NIL {
+                    strip_pseudos(mut t, s, o)
+                    w.selectors.push(InlineSelector { node: s, rule: i, spec: css_specificity(t.c, s), from: 0, to: 0 })
+                    s = t.c.node(s).next
+                }
+            }
+            collect_selectors(mut t, mut w, n.b, allowed, o)
+        }
+        i = n.next
+    }
+}
+
+/// Removes the pseudo-classes and elements only a browser can judge, where the options allow it.
+priv fn strip_pseudos(mut t: CssTools, s: u32, o: InlineStyles) {
+    let odd: Vec<u32> = []
+    t.o.clear()
+    let k = t.c.node(s).first
+    while k != NIL {
+        let n = t.c.node(k)
+        if n.kind == .PseudoClass || n.kind == .PseudoElement {
+            let known = false
+            for p in PRESERVED_PSEUDOS.split(" ") { if std.bytes.eq(p, t.c.text(n.text)) { known = true } }
+            if !known {
+                odd.push(k)
+                put_css(t.c, mut t.o, k)
+            }
+        }
+        k = n.next
+    }
+    if odd.len() > 0 && holds(o.use_pseudos, t.o.text) { for p in odd { t.c.remove(p) } }
+}
+
+/// The `[name]` tests among the parts of the selectors.
+priv fn selects_attr(t: CssTools, w: Inliner, name: [u8]) -> bool {
+    for s in w.selectors {
+        let k = t.c.node(s.node).first
+        while k != NIL {
+            if t.c.node(k).kind == .AttributeSelector && std.bytes.eq(t.c.name(k), name) { return true }
+            k = t.c.node(k).next
+        }
+    }
+    false
+}
+
+/// Does a selector need class or id `name` on an element other than the one it selects? Only a part
+/// right before a combinator counts, as in SVGO.
+priv fn needed_above(t: CssTools, w: Inliner, name: [u8], kind: CssKind, attr: [u8]) -> bool {
+    for s in w.selectors {
+        let k = t.c.node(s.node).first
+        while k != NIL {
+            let n = t.c.node(k)
+            k = n.next
+            if k == NIL || t.c.node(k).kind != .Combinator { continue }
+            if n.kind == kind && std.bytes.eq(t.c.text(n.text), name) { return true }
+            if n.kind == .AttributeSelector && n.a != NIL && std.bytes.eq(t.c.text(n.text), attr) && std.bytes.eq(t.c.name(n.a), name) { return true }
+        }
+    }
+    false
+}
+
+/// Puts the declarations of `rule` under those of the `style` of `el`.
+priv fn inline_rule(mut d: Doc, mut t: CssTools, w: Inliner, rule: u32, el: u32) {
+    let style = d.attr(el, N_STYLE) ?? Span { off: 0, len: 0 }
+    let list = t.c.parse_style(d.text(style))
+    let first = NIL
+    let own: Vec<(std.bytes.Bytes, u32)> = []
+    let k = t.c.node(list).first
+    while k != NIL {
+        if t.c.node(k).kind == .Declaration {
+            if first == NIL { first = k }
+            let lower = std.bytes.Bytes.new()
+            for b in t.c.name(k) { lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+            let at = own.len()
+            for j in 0..own.len() { if std.bytes.eq(own[j].0, lower) { at = j } }
+            if at < own.len() { own[at].1 = k } else { own.push((lower, k)) }
+        }
+        k = t.c.node(k).next
+    }
+    k = t.c.node(t.c.node(rule).b).first
+    while k != NIL {
+        let n = t.c.node(k)
+        let from = k
+        k = n.next
+        if n.kind != .Declaration { continue }
+        let property = d.names.find(t.c.text(n.text))
+        if property != NIL && (name_flags(property) & AT_PRESENTATION) != 0 {
+            if has_attr(d, el, property) && !selects_attr(t, w, t.c.text(n.text)) { d.remove_attr(el, property) }
+        }
+        let at = own.len()
+        for j in 0..own.len() { if std.bytes.eq(own[j].0, t.c.text(n.text)) { at = j } }
+        if at == own.len() {
+            let c = t.c.twin(from)
+            t.c.insert(list, c, first)
+        } else if t.c.node(own[at].1).flag != 1 && n.flag == 1 {
+            let old = own[at].1
+            let c = t.c.twin(from)
+            t.c.insert(list, c, old)
+            if first == old { first = c }
+            t.c.remove(old)
+            own[at].1 = c
+        }
+    }
+    write_css(t.c, mut t.o, list)
+    if t.o.text.len() > 0 {
+        let v = d.add_text(t.o.text)
+        d.set_attr(el, N_STYLE, v)
+    }
+}
+
+/// Drops from `el` the class names, then the id, that `s` no longer needs.
+priv fn drop_names(mut d: Doc, t: CssTools, w: Inliner, s: u32, el: u32) {
+    if d.attr(el, N_CLASS) is .Some(v) {
+        let names: Vec<std.bytes.Bytes> = []
+        let rest = d.text(v)
+        let a: u64 = 0
+        while a <= rest.len() {
+            let e = a + index_of(rest[a..], ' ')
+            let have = false
+            for n in names { if std.bytes.eq(n, rest[a..e]) { have = true } }
+            if !have {
+                let b = std.bytes.Bytes.new()
+                b.push_bytes(rest[a..e])
+                names.push(b)
+            }
+            a = e + 1
+        }
+        let k = t.c.node(s).first
+        while k != NIL {
+            let n = t.c.node(k)
+            if n.kind == .ClassSelector && !needed_above(t, w, t.c.text(n.text), .ClassSelector, b"class") {
+                names.retain { b => !std.bytes.eq(b, t.c.text(n.text)) }
+            }
+            k = n.next
+        }
+        if names.len() == 0 {
+            d.remove_attr(el, N_CLASS)
+        } else {
+            let all = std.bytes.Bytes.new()
+            for i in 0..names.len() {
+                if i > 0 { all.push_byte(' ') }
+                all.push_bytes(names[i])
+            }
+            if !std.bytes.eq(all, d.text(v)) {
+                let nv = d.add_text(all)
+                d.set_attr(el, N_CLASS, nv)
+            }
+        }
+    }
+    let k = t.c.node(s).first
+    if k == NIL || t.c.node(k).kind != .IdSelector { return }
+    if d.attr(el, N_ID) is .Some(v) {
+        if std.bytes.eq(d.text(v), t.c.name(k)) && !needed_above(t, w, t.c.name(k), .IdSelector, b"id") { d.remove_attr(el, N_ID) }
+    }
+}
+
+/// Removes the rules under `list` that have no selector left.
+priv fn drop_bare_rules(mut c: Css, list: u32) {
+    let i = c.node(list).first
+    while i != NIL {
+        let n = c.node(i)
+        if n.kind == .Rule {
+            if c.node(n.a).kind == .SelectorList && c.node(n.a).first == NIL { c.remove(i) } else { drop_bare_rules(mut c, n.b) }
+        } else if n.kind == .Atrule && n.b != NIL {
+            drop_bare_rules(mut c, n.b)
+        }
+        i = n.next
+    }
+}
+
+pub fn inline_styles(mut d: Doc, o: InlineStyles, mut t: CssTools) {
+    let w = Inliner { sheets: [], selectors: [], matched: [] }
+    t.c.reset()
+    t.c.values = false
+    let css = std.bytes.Bytes.new()
+    let elements: Vec<u32> = []
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind == .Element && n.name == N_FOREIGNOBJECT {
+            i = after_subtree(d, i)
+            continue
+        }
+        if n.kind == .Element && n.name == N_STYLE && n.first != NIL && is_css_type(d, i) {
+            css.clear()
+            let k = n.first
+            while k != NIL {
+                let m = d.node(k)
+                if m.kind == .Text || m.kind == .Cdata { css.push_bytes(d.text(m.text)) }
+                k = m.next
+            }
+            let sheet = t.c.parse_sheet(css)
+            w.sheets.push(InlineSheet { style: i, sheet })
+            collect_selectors(mut t, mut w, sheet, holds(o.use_mqs, b""), o)
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    if w.sheets.len() == 0 { return }
+    i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if d.node(i).kind == .Element { elements.push(i) }
+        i = next_in_tree(d, i, 0)
+    }
+    // Strongest first, and among equals the last one.
+    w.selectors.sort_by { a, b => compare_spec(a.spec, b.spec) }
+    w.selectors.reverse()
+    for k in 0..w.selectors.len() {
+        let s = w.selectors[k].node
+        let rule = w.selectors[k].rule
+        if !can_match(t.c, s) { continue }
+        let from = w.matched.len()
+        for el in elements {
+            if !matches_css(d, t.c, s, el) { continue }
+            w.matched.push(el)
+            if o.only_matched_once && w.matched.len() - from > 1 { break }
+        }
+        let n = w.matched.len() - from
+        if n == 0 || (o.only_matched_once && n > 1) {
+            w.matched.truncate(from)
+            continue
+        }
+        for j in from..w.matched.len() {
+            let el = w.matched[j]
+            inline_rule(mut d, mut t, w, rule, el)
+        }
+        w.selectors[k].from = from.to_u32()
+        w.selectors[k].to = w.matched.len().to_u32()
+        if o.remove_matched_selectors { t.c.remove(s) }
+    }
+    if !o.remove_matched_selectors { return }
+    for k in 0..w.selectors.len() {
+        for j in w.selectors[k].from..w.selectors[k].to {
+            let s = w.selectors[k].node
+            let el = w.matched[j.to_u64()]
+            drop_names(mut d, t, w, s, el)
+        }
+    }
+    for s in w.sheets {
+        drop_bare_rules(mut t.c, s.sheet)
+        if t.c.node(s.sheet).first == NIL {
+            d.detach(s.style)
+            continue
+        }
+        let k = d.node(s.style).first
+        let kind = d.node(k).kind
+        if kind != .Text && kind != .Cdata { continue }
+        write_css(t.c, mut t.o, s.sheet)
+        d.nodes[k.to_u64()].text = d.add_text(t.o.text)
+        // The rest of the text is in the first node now.
+        k = d.node(k).next
+        while k != NIL {
+            let next = d.node(k).next
+            if d.node(k).kind == .Text || d.node(k).kind == .Cdata { d.detach(k) }
+            k = next
+        }
+    }
+}
+
+// ---- minifyStyles ------------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct MinifyStyles {
+    pub css: MinifyOptions
+    pub tags: bool = true
+    pub ids: bool = true
+    pub classes: bool = true
+    /// Trusts what the document shows even when it holds scripts.
+    pub force: bool = false
+}
+
+pub fn MinifyStyles.new() -> MinifyStyles { MinifyStyles { css: MinifyOptions {} } }
+
+pub fn minify_styles(mut d: Doc, o: MinifyStyles, mut t: CssTools) {
+    let sheets: Vec<u32> = []
+    let styled: Vec<u32> = []
+    let scripted = false
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind == .Element {
+            if has_scripts(d, i) { scripted = true }
+            if n.name == N_STYLE && n.first != NIL { sheets.push(i) } else if has_attr(d, i, N_STYLE) { styled.push(i) }
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    if sheets.len() > 0 {
+        let usage = CssUsage { tags: .None, ids: .None, classes: .None }
+        if !scripted || o.force { usage = read_usage(mut d, o) }
+        for s in sheets { minify_style_element(mut d, o, mut t, s, usage) }
+    }
+    for el in styled {
+        let .Some(v) = d.attr(el, N_STYLE) else { continue }
+        if !minify_style(mut t.mini, d.text(v), o.css, d) || std.bytes.eq(t.mini.o.text, d.text(v)) { continue }
+        let s = d.add_text(t.mini.o.text)
+        d.set_attr(el, N_STYLE, s)
+    }
+}
+
+priv fn minify_style_element(mut d: Doc, o: MinifyStyles, mut t: CssTools, i: u32, usage: CssUsage) {
+    let k = d.node(i).first
+    let n = d.node(k)
+    if n.kind != .Text && n.kind != .Cdata { return }
+    if !minify_sheet(mut t.mini, d.text(n.text), o.css, d, usage) { return }
+    if t.mini.o.text.len() == 0 {
+        d.detach(i)
+        return
+    }
+    let css = d.text(n.text)
+    let marked = index_of(css, '<') < css.len() || index_of(css, '>') < css.len()
+    d.nodes[k.to_u64()].kind = if marked { .Cdata } else { .Text }
+    d.nodes[k.to_u64()].text = d.add_text(t.mini.o.text)
+}
+
+priv fn read_usage(mut d: Doc, o: MinifyStyles) -> CssUsage {
+    let tags: Map<u32, bool> = Map.new()
+    let ids: Map<u32, bool> = Map.new()
+    let classes: Map<u32, bool> = Map.new()
+    let text = std.bytes.Bytes.new()
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if d.node(i).kind == .Element {
+            let _ = base_name(d.names.text_of(d.node(i).name), 0, mut text)
+            tags.insert(d.names.intern(text), true)
+            if d.attr(i, N_ID) is .Some(v) {
+                text.clear()
+                text.push_bytes(d.text(v))
+                ids.insert(d.names.intern(text), true)
+            }
+            if d.attr(i, N_CLASS) is .Some(v) {
+                let a = v.off
+                let end = v.off + v.len
+                while a <= end {
+                    let e = a
+                    while e < end && !css_space(d.buf.byte(e.to_u64())) { e += 1 }
+                    text.clear()
+                    text.push_bytes(d.buf.view_range(a.to_u64(), e.to_u64()))
+                    classes.insert(d.names.intern(text), true)
+                    a = e + 1
+                }
+            }
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    CssUsage { tags: if o.tags { .Some(tags) } else { .None }, ids: if o.ids { .Some(ids) } else { .None }, classes: if o.classes { .Some(classes) } else { .None } }
+}

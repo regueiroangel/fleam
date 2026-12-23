@@ -1,0 +1,484 @@
+/// Shapes to paths, id cleanup and hidden elements.
+namespace fleam
+
+/// Precision that keeps every digit.
+pub const EXACT: i64 = -1
+
+/// The next number of `[-+]?(\d*\.\d+|\d+\.?)([eE][-+]?\d+)?` in `s` from `at`: its start and end.
+pub fn next_number(s: [u8], at: u64) -> Option<(u64, u64)> {
+    let n = s.len()
+    let i = at
+    while i < n {
+        let c = s[i]
+        if !is_digit(c) && c != '.' && c != '-' && c != '+' {
+            i += 1
+            continue
+        }
+        let k = if c == '-' || c == '+' { i + 1 } else { i }
+        let a = k
+        while k < n && is_digit(s[k]) { k += 1 }
+        let whole = k > a
+        let ok = whole
+        if k < n && s[k] == '.' {
+            if k + 1 < n && is_digit(s[k + 1]) {
+                k += 1
+                while k < n && is_digit(s[k]) { k += 1 }
+                ok = true
+            } else if whole {
+                k += 1
+            }
+        }
+        if !ok {
+            i += 1
+            continue
+        }
+        if k < n && (s[k] == 'e' || s[k] == 'E') {
+            let e = k + 1
+            if e < n && (s[e] == '-' || s[e] == '+') { e += 1 }
+            if e < n && is_digit(s[e]) {
+                while e < n && is_digit(s[e]) { e += 1 }
+                k = e
+            }
+        }
+        return .Some((i, k))
+    }
+    .None
+}
+
+/// `Number(attribute || '0')`.
+priv fn number_attr(d: Doc, i: u32, name: u32) -> f64 { if d.attr(i, name) is .Some(v) { js_number(js_trim(d.text(v))) } else { 0.0 } }
+
+@derive(Copy)
+pub struct ConvertShapeToPath {
+    pub convert_arcs: bool = false
+    pub float_precision: i64 = -1
+}
+
+pub fn convert_shape_to_path(mut d: Doc, o: ConvertShapeToPath) {
+    let items: Vec<PathItem> = []
+    let order: Vec<u32> = []
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind != .Element || (name_flags(n.name) & EL_SHAPE) == 0 || n.name == N_PATH {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        items.clear()
+        let used: [u32; 4] = [NIL, NIL, NIL, NIL]
+        if n.name == N_RECT && has_attr(d, i, N_WIDTH) && has_attr(d, i, N_HEIGHT) && !has_attr(d, i, N_RX) && !has_attr(d, i, N_RY) {
+            let x = number_attr(d, i, N_X)
+            let y = number_attr(d, i, N_Y)
+            let w = number_attr(d, i, N_WIDTH)
+            let h = number_attr(d, i, N_HEIGHT)
+            if !(x - y + w - h).is_nan() {
+                items.push(item2('M', x, y))
+                items.push(item1('H', x + w))
+                items.push(item1('V', y + h))
+                items.push(item1('H', x))
+                items.push(PathItem.of('z', 0, ZERO7))
+                used = [N_X, N_Y, N_WIDTH, N_HEIGHT]
+            }
+        } else if n.name == N_LINE {
+            let x1 = number_attr(d, i, N_X1)
+            let y1 = number_attr(d, i, N_Y1)
+            let x2 = number_attr(d, i, N_X2)
+            let y2 = number_attr(d, i, N_Y2)
+            if !(x1 - y1 + x2 - y2).is_nan() {
+                items.push(item2('M', x1, y1))
+                items.push(item2('L', x2, y2))
+                used = [N_X1, N_Y1, N_X2, N_Y2]
+            }
+        } else if n.name == N_POLYLINE || n.name == N_POLYGON {
+            if d.attr(i, N_POINTS) is .Some(points) {
+                let s = d.text(points)
+                let at: u64 = 0
+                let count: u64 = 0
+                loop {
+                    let .Some((a, e)) = next_number(s, at) else { break }
+                    let v = scan_number(s[..e], a).value
+                    if count % 2 == 0 {
+                        items.push(item1(if count == 0 { 'M' } else { 'L' }, v))
+                    } else {
+                        let k = items.len() - 1
+                        items[k].args[1] = v
+                        items[k].n = 2
+                    }
+                    count += 1
+                    at = e
+                }
+                if count < 4 {
+                    i = drop_node(mut d, i)
+                    continue
+                }
+                if n.name == N_POLYGON { items.push(PathItem.of('z', 0, ZERO7)) }
+                used = [N_POINTS, NIL, NIL, NIL]
+            }
+        } else if o.convert_arcs && (n.name == N_CIRCLE || n.name == N_ELLIPSE) {
+            let cx = number_attr(d, i, N_CX)
+            let cy = number_attr(d, i, N_CY)
+            let rx = number_attr(d, i, if n.name == N_CIRCLE { N_R } else { N_RX })
+            let ry = if n.name == N_CIRCLE { rx } else { number_attr(d, i, N_RY) }
+            if !(cx - cy + rx - ry).is_nan() {
+                items.push(item2('M', cx, cy - ry))
+                items.push(PathItem.of('A', 7, [rx, ry, 0.0, 1.0, 0.0, cx, cy + ry]))
+                items.push(PathItem.of('A', 7, [rx, ry, 0.0, 1.0, 0.0, cx, cy - ry]))
+                items.push(PathItem.of('z', 0, ZERO7))
+                used = if n.name == N_CIRCLE { [N_CX, N_CY, N_R, NIL] } else { [N_CX, N_CY, N_RX, N_RY] }
+            }
+        }
+        if items.len() > 0 {
+            order.clear()
+            for k in 0..items.len() { order.push(k.to_u32()) }
+            let off = d.buf.len().to_u32()
+            push_path(mut d.buf, items, order, o.float_precision, false)
+            let v = Span { off, len: d.buf.len().to_u32() - off }
+            d.nodes[i.to_u64()].name = N_PATH
+            d.set_attr(i, N_D, v)
+            for name in used { if name != NIL { d.remove_attr(i, name) } }
+        }
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+@inline
+priv fn item1(c: u8, x: f64) -> PathItem { PathItem.of(c, 1, [x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+
+@inline
+priv fn item2(c: u8, x: f64, y: f64) -> PathItem { PathItem.of(c, 2, [x, y, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+
+pub struct CleanupIds {
+    pub remove: bool = true
+    pub minify: bool = true
+    pub preserve: Vec<str> = []
+    pub preserve_prefixes: Vec<str> = []
+    pub force: bool = false
+}
+
+priv fn is_preserved(o: CleanupIds, id: [u8]) -> bool {
+    for p in o.preserve { if std.bytes.eq(p, id) { return true } }
+    for p in o.preserve_prefixes { if starts_with(id, p) { return true } }
+    false
+}
+
+@derive(Copy)
+struct IdRef { id: u32, node: u32, name: u32 }
+
+pub fn cleanup_ids(mut d: Doc, o: CleanupIds) {
+    // The element of each id, in order of appearance, and every reference to an id.
+    let owners: Vec<(u32, u32)> = []
+    let owner_of: Map<u32, u64> = Map.new()
+    let refs: Vec<IdRef> = []
+    let found: Vec<u32> = []
+    let scratch = std.bytes.Bytes.new()
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind != .Element {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        if !o.force {
+            if (n.name == N_STYLE && n.first != NIL) || has_scripts(d, i) { return }
+            if n.name == N_SVG {
+                let only_defs = true
+                let c = n.first
+                while c != NIL {
+                    if !is_named(d, c, N_DEFS) { only_defs = false }
+                    c = d.node(c).next
+                }
+                if only_defs {
+                    i = after_subtree(d, i)
+                    continue
+                }
+            }
+        }
+        let a = n.attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if r.name == N_ID {
+                scratch.clear()
+                scratch.push_bytes(d.text(r.value))
+                let id = d.names.intern(scratch)
+                if owner_of.lookup(id) is .Some(_) {
+                    d.remove_attr(i, N_ID)
+                } else {
+                    owner_of.insert(id, owners.len())
+                    owners.push((id, i))
+                }
+            } else {
+                found.clear()
+                find_references(mut d, r, mut found, mut scratch)
+                for id in found { refs.push(IdRef { id, node: i, name: r.name }) }
+            }
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    // Referenced ids by first reference, each with its references chained in order.
+    let first: Map<u32, u64> = Map.new()
+    let heads: Vec<u64> = []
+    let tails: Vec<u64> = []
+    let chain: Vec<u64> = Vec.filled(refs.len(), 0u64)
+    for k in 0..refs.len() {
+        if first.lookup(refs[k].id) is .Some(g) {
+            chain[tails[g]] = k + 1
+            tails[g] = k
+        } else {
+            first.insert(refs[k].id, heads.len())
+            heads.push(k)
+            tails.push(k)
+        }
+    }
+    let counter: Vec<u8> = []
+    let short = std.bytes.Bytes.new()
+    let old = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for h in heads {
+        let id = refs[h].id
+        let .Some(w) = owner_of.lookup(id) else { continue }
+        let node = owners[w].1
+        old.clear()
+        old.push_bytes(d.names.text_of(id))
+        if o.minify && !is_preserved(o, old) {
+            loop {
+                next_id(mut counter)
+                short.clear()
+                for c in counter { short.push_byte(if c < 26 { 'a' + c } else { 'A' + (c - 26) }) }
+                if is_preserved(o, short) { continue }
+                // Skip a name that something refers to but no element has.
+                let same = d.names.find(short)
+                if same == NIL { break }
+                if first.lookup(same) is .None { break }
+                if owner_of.lookup(same) is .Some(ow) { if owners[ow].1 != NIL { break } }
+            }
+            let v = d.add_text(short)
+            d.set_attr(node, N_ID, v)
+            let k = h
+            loop {
+                let r = refs[k]
+                if d.attr(r.node, r.name) is .Some(value) {
+                    out.clear()
+                    if index_of(d.text(value), '#') < d.text(value).len() {
+                        scratch.clear()
+                        scratch.push_byte('#')
+                        encode_uri(old, mut scratch)
+                        replace_first(d.text(value), scratch, short, 1, 0, mut out)
+                        scratch.clear()
+                        scratch.push_byte('#')
+                        scratch.push_bytes(old)
+                        let half = std.bytes.Bytes.new()
+                        half.push_bytes(out)
+                        out.clear()
+                        replace_first(half, scratch, short, 1, 0, mut out)
+                    } else {
+                        scratch.clear()
+                        scratch.push_bytes(old)
+                        scratch.push_byte('.')
+                        replace_first(d.text(value), scratch, short, 0, 1, mut out)
+                    }
+                    if !std.bytes.eq(out, d.text(value)) {
+                        let nv = d.add_text(out)
+                        d.set_attr(r.node, r.name, nv)
+                    }
+                }
+                if chain[k] == 0 { break }
+                k = chain[k] - 1
+            }
+        }
+        owners[w].1 = NIL
+    }
+    if !o.remove { return }
+    for w in owners { if w.1 != NIL && !is_preserved(o, d.names.text_of(w.0)) { d.remove_attr(w.1, N_ID) } }
+}
+
+/// Copies `s`, writing `to` over the first `what` except its first `head` and last `tail` bytes.
+priv fn replace_first(s: [u8], what: [u8], to: [u8], head: u64, tail: u64, mut out: std.bytes.Bytes) {
+    let at = std.bytes.find(s, 0, s.len(), what)
+    if at + what.len() > s.len() {
+        out.push_bytes(s)
+        return
+    }
+    out.push_bytes(s[..at + head])
+    out.push_bytes(to)
+    out.push_bytes(s[at + what.len() - tail..])
+}
+
+/// Counts in base 52, most significant digit first.
+priv fn next_id(mut c: Vec<u8>) {
+    let i = c.len()
+    while i > 0 {
+        i -= 1
+        if c[i] < 51 {
+            c[i] += 1
+            return
+        }
+        c[i] = 0
+    }
+    c.push(0)
+}
+
+@derive(Copy)
+pub struct RemoveHiddenElems {
+    pub is_hidden: bool = true
+    pub display_none: bool = true
+    pub opacity0: bool = true
+    pub circle_r0: bool = true
+    pub ellipse_rx0: bool = true
+    pub ellipse_ry0: bool = true
+    pub rect_width0: bool = true
+    pub rect_height0: bool = true
+    pub pattern_width0: bool = true
+    pub pattern_height0: bool = true
+    pub image_width0: bool = true
+    pub image_height0: bool = true
+    pub path_empty_d: bool = true
+    pub polyline_empty_points: bool = true
+    pub polygon_empty_points: bool = true
+}
+
+struct HiddenWork {
+    unrendered: Vec<u32>
+    /// Ids of elements taken out of `<defs>`.
+    removed: Vec<u32>
+    defs: Vec<u32>
+    uses: Vec<(u32, u32)>
+    referenced: Map<u32, bool>
+    refs: Vec<u32>
+    scratch: std.bytes.Bytes
+    items: Vec<PathItem>
+}
+
+pub fn remove_hidden_elems(mut d: Doc, o: RemoveHiddenElems) {
+    let sheet = collect_sheet(mut d)
+    let w = HiddenWork { unrendered: [], removed: [], defs: [], uses: [], referenced: Map.new(), refs: [], scratch: std.bytes.Bytes.new(), items: [] }
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind != .Element {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        if (name_flags(n.name) & EL_NON_RENDERING) != 0 {
+            w.unrendered.push(i)
+            i = after_subtree(d, i)
+            continue
+        }
+        if o.opacity0 && own_style(d, mut sheet, i, N_OPACITY).is_static(d, b"0") {
+            if n.name == N_PATH {
+                w.unrendered.push(i)
+                i = after_subtree(d, i)
+            } else {
+                i = remove_hidden(mut d, mut w, i)
+            }
+            continue
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    let kept_scripts = false
+    i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind != .Element {
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        if (n.name == N_STYLE && n.first != NIL) || has_scripts(d, i) {
+            kept_scripts = true
+            i = next_in_tree(d, i, 0)
+            continue
+        }
+        if n.name == N_DEFS { w.defs.push(i) }
+        if n.name == N_USE { note_use(mut d, mut w, i) }
+        if is_invisible(d, mut sheet, i, o, mut w) {
+            i = remove_hidden(mut d, mut w, i)
+            continue
+        }
+        let a = n.attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            w.refs.clear()
+            find_references(mut d, r, mut w.refs, mut w.scratch)
+            for id in w.refs { w.referenced.insert(id, true) }
+            a = r.next
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    for id in w.removed { for u in w.uses { if u.0 == id { d.detach(u.1) } } }
+    if !kept_scripts { for n in w.unrendered { if d.node(n).parent != NIL && is_unreferenced(d, w, n) { d.detach(n) } } }
+    for n in w.defs { if d.node(n).first == NIL { d.detach(n) } }
+}
+
+priv fn note_use(mut d: Doc, mut w: HiddenWork, i: u32) {
+    let a = d.node(i).attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        if is_href(d, r.name) && r.value.len > 0 {
+            w.scratch.clear()
+            w.scratch.push_bytes(d.text(r.value)[1..])
+            w.uses.push((d.names.intern(w.scratch), i))
+        }
+        a = r.next
+    }
+}
+
+/// Removes an element, remembering its id if it was a definition.
+priv fn remove_hidden(mut d: Doc, mut w: HiddenWork, i: u32) -> u32 {
+    if is_named(d, d.node(i).parent, N_DEFS) {
+        if d.attr(i, N_ID) is .Some(id) {
+            w.scratch.clear()
+            w.scratch.push_bytes(d.text(id))
+            w.removed.push(d.names.intern(w.scratch))
+        }
+    }
+    drop_node(mut d, i)
+}
+
+priv fn is_unreferenced(d: Doc, w: HiddenWork, i: u32) -> bool {
+    if d.attr(i, N_ID) is .Some(v) {
+        let id = d.names.find(d.text(v))
+        if id != NIL { if w.referenced.lookup(id) is .Some(_) { return false } }
+    }
+    let c = d.node(i).first
+    while c != NIL {
+        if d.node(c).kind == .Element && !is_unreferenced(d, w, c) { return false }
+        c = d.node(c).next
+    }
+    true
+}
+
+priv fn has_visible_child(d: Doc, i: u32) -> bool {
+    let c = next_in_tree(d, i, i)
+    while c != NIL {
+        if d.node(c).kind == .Element && attr_is(d, c, N_VISIBILITY, b"visible") { return true }
+        c = next_in_tree(d, c, i)
+    }
+    false
+}
+
+priv fn is_invisible(d: Doc, mut sheet: Sheet, i: u32, o: RemoveHiddenElems, mut w: HiddenWork) -> bool {
+    let n = d.node(i)
+    let zero: [u8; 1] = b"0"
+    if n.name == N_CIRCLE {
+        if o.circle_r0 && n.first == NIL && attr_is(d, i, N_R, zero) { return true }
+    } else if n.name == N_ELLIPSE {
+        if n.first == NIL && ((o.ellipse_rx0 && attr_is(d, i, N_RX, zero)) || (o.ellipse_ry0 && attr_is(d, i, N_RY, zero))) { return true }
+    } else if n.name == N_RECT {
+        if n.first == NIL && o.rect_width0 && (attr_is(d, i, N_WIDTH, zero) || (o.rect_height0 && attr_is(d, i, N_HEIGHT, zero))) { return true }
+    } else if n.name == N_PATTERN {
+        if (o.pattern_width0 && attr_is(d, i, N_WIDTH, zero)) || (o.pattern_height0 && attr_is(d, i, N_HEIGHT, zero)) { return true }
+    } else if n.name == N_IMAGE {
+        if (o.image_width0 && attr_is(d, i, N_WIDTH, zero)) || (o.image_height0 && attr_is(d, i, N_HEIGHT, zero)) { return true }
+    } else if (n.name == N_POLYLINE && o.polyline_empty_points) || (n.name == N_POLYGON && o.polygon_empty_points) {
+        if !has_attr(d, i, N_POINTS) { return true }
+    }
+    if o.is_hidden && computed_style(d, mut sheet, i, N_VISIBILITY).is_static(d, b"hidden") && !has_visible_child(d, i) { return true }
+    if o.display_none && n.name != N_MARKER && computed_style(d, mut sheet, i, N_DISPLAY).is_static(d, b"none") { return true }
+    if o.path_empty_d && n.name == N_PATH {
+        let .Some(v) = d.attr(i, N_D) else { return true }
+        parse_path(d.text(v), mut w.items, 2)
+        if w.items.len() == 0 { return true }
+        if w.items.len() == 1 && computed_style(d, mut sheet, i, N_MARKER_START).kind == .Missing && computed_style(d, mut sheet, i, N_MARKER_END).kind == .Missing { return true }
+    }
+    false
+}

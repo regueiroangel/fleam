@@ -1,0 +1,293 @@
+/// Tree walks, generated-table lookups and reference scanning shared by the plugins.
+namespace fleam
+
+/// The node after `i` in document order, passing over its children.
+pub fn after_subtree(d: Doc, i: u32) -> u32 {
+    let c = i
+    while c != NIL {
+        let m = d.node(c)
+        if m.next != NIL { return m.next }
+        c = m.parent
+    }
+    NIL
+}
+
+/// Detaches `i` and answers the node a document-order walk visits next.
+pub fn drop_node(mut d: Doc, i: u32) -> u32 {
+    let n = after_subtree(d, i)
+    d.detach(i)
+    n
+}
+
+/// Is `i` an element called `name`?
+@inline
+pub fn is_named(d: Doc, i: u32, name: u32) -> bool { d.nodes[i.to_u64()].kind == .Element && d.nodes[i.to_u64()].name == name }
+
+@inline
+pub fn has_attr(d: Doc, i: u32, name: u32) -> bool { d.find_attr(i, name) != NIL }
+
+/// Does the attribute exist with exactly this text?
+pub fn attr_is(d: Doc, i: u32, name: u32, text: [u8]) -> bool {
+    let a = d.find_attr(i, name)
+    a != NIL && std.bytes.eq(d.text(d.attrs[a.to_u64()].value), text)
+}
+
+pub fn attr_count(d: Doc, i: u32) -> u64 {
+    let n: u64 = 0
+    let a = d.node(i).attr
+    while a != NIL {
+        n += 1
+        a = d.attrs[a.to_u64()].next
+    }
+    n
+}
+
+@inline
+pub fn starts_with(s: [u8], p: [u8]) -> bool { s.len() >= p.len() && std.bytes.eq(s[..p.len()], p) }
+
+@inline
+pub fn ends_with(s: [u8], p: [u8]) -> bool { s.len() >= p.len() && std.bytes.eq(s[s.len() - p.len()..], p) }
+
+/// The offset of `c` in `s`, or its length.
+@inline
+pub fn index_of(s: [u8], c: u8) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && s[i] != c { i += 1 }
+    i
+}
+
+/// The part of a name before its first colon, or `.None` without one.
+pub fn prefix_of(name: [u8]) -> Option<Span> {
+    let i = index_of(name, ':')
+    if i == name.len() { .None } else { .Some(Span { off: 0, len: i.to_u32() }) }
+}
+
+/// The table row of an element, or `NIL` for one SVGO does not know.
+@inline
+pub fn elem_row(name: u32) -> u32 {
+    if name >= NAME_COUNT { return NIL }
+    let r = ELEM_INDEX[name.to_u64()]
+    if r == 0 { NIL } else { r.to_u32() - 1 }
+}
+
+@inline
+priv fn set_word(row: u32, name: u32) -> u64 { row.to_u64() * SET_WORDS + (name >> 5).to_u64() }
+
+pub fn row_allows_child(row: u32, name: u32) -> bool { name < NAME_COUNT && (ELEM_CHILDREN[set_word(row, name)] >> (name & 31)) & 1 == 1 }
+
+pub fn row_has_children(row: u32) -> bool {
+    for i in 0..SET_WORDS { if ELEM_CHILDREN[row.to_u64() * SET_WORDS + i] != 0 { return true } }
+    false
+}
+
+pub fn row_allows_attr(row: u32, name: u32) -> bool { name < NAME_COUNT && (ELEM_ATTRS[set_word(row, name)] >> (name & 31)) & 1 == 1 }
+
+pub fn row_deprecates(row: u32, name: u32, unsafe_too: bool) -> bool {
+    if name >= NAME_COUNT { return false }
+    let w = set_word(row, name)
+    let set = ELEM_DEPRECATED_SAFE[w] | (if unsafe_too { ELEM_DEPRECATED_UNSAFE[w] } else { 0 })
+    (set >> (name & 31)) & 1 == 1
+}
+
+/// Is `value` the default of attribute `name` on the element of `row`?
+pub fn is_default_value(row: u32, name: u32, value: [u8]) -> bool {
+    for i in DEFAULT_OFFS[row.to_u64()]..DEFAULT_OFFS[row.to_u64() + 1] {
+        if DEFAULT_NAME[i.to_u64()] != name { continue }
+        let v = DEFAULT_VALUE[i.to_u64()]
+        let a = (v >> 8).to_u64()
+        return std.bytes.eq(DEFAULT_TEXT[a..a + (v & 255).to_u64()], value)
+    }
+    false
+}
+
+/// The start and end of the value of lower-case `key` in a generated table of sorted pairs.
+pub fn find_pair(text: [u8], offs: [u16], key: [u8]) -> Option<(u64, u64)> {
+    let lo: u64 = 0
+    let hi = (offs.len() - 1) / 2
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let a = offs[m * 2].to_u64()
+        let b = offs[m * 2 + 1].to_u64()
+        match compare_bytes(text[a..b], key) {
+            .Less => { lo = m + 1 }
+            .Greater => { hi = m }
+            .Equal => return .Some((b, offs[m * 2 + 2].to_u64()))
+        }
+    }
+    .None
+}
+
+@inline
+priv fn word_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' }
+
+@inline
+priv fn line_end(c: u8) -> bool { c == '\n' || c == '\r' }
+
+/// The next `url(#id)` in `s` from `at`: the range of the id and the end of the match.
+pub fn next_url_reference(s: [u8], at: u64) -> Option<(u64, u64, u64)> {
+    let n = s.len()
+    let i = at
+    while i + 6 <= n {
+        if s[i] != 'u' || s[i + 1] != 'r' || s[i + 2] != 'l' || s[i + 3] != '(' || (i > 0 && word_char(s[i - 1])) {
+            i += 1
+            continue
+        }
+        let k = i + 4
+        let quote: u8 = 0
+        if s[k] == '"' || s[k] == '\'' {
+            quote = s[k]
+            k += 1
+        }
+        if k < n && s[k] == '#' {
+            let a = k + 1
+            let e = a + 1
+            while e < n && !line_end(s[e - 1]) {
+                if quote == 0 && s[e] == ')' { return .Some((a, e, e + 1)) }
+                if quote != 0 && s[e] == quote && e + 1 < n && s[e + 1] == ')' { return .Some((a, e, e + 2)) }
+                e += 1
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn includes_url_reference(s: [u8]) -> bool { next_url_reference(s, 0) is .Some(_) }
+
+/// Is there something like `var(--name)` in `s`?
+pub fn includes_css_var(s: [u8]) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        if s[i] == 'v' && s[i + 1] == 'a' && s[i + 2] == 'r' {
+            let k = i + 3
+            while k < n && js_space_at(s, k) > 0 { k += js_space_at(s, k) }
+            if k < n && s[k] == '(' {
+                k += 1
+                while k < n && js_space_at(s, k) > 0 { k += js_space_at(s, k) }
+                if k + 1 < n && s[k] == '-' && s[k + 1] == '-' { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+@inline
+pub fn is_href(d: Doc, name: u32) -> bool { name == N_HREF || name == N_XLINK_HREF || (name >= NAME_COUNT && ends_with(d.names.text_of(name), b":href")) }
+
+/// Decodes `%XX` as `decodeURI` does, except that text it would reject stays as it is.
+priv fn decode_uri(s: [u8], mut out: std.bytes.Bytes) {
+    out.clear()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            let h = hex_value(s[i + 1])
+            let l = hex_value(s[i + 2])
+            if h < 16 && l < 16 {
+                let c = h * 16 + l
+                let reserved = c == ';' || c == '/' || c == '?' || c == ':' || c == '@' || c == '&' || c == '=' || c == '+' || c == '$' || c == ',' || c == '#'
+                if !reserved {
+                    out.push_byte(c)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+}
+
+@inline
+pub fn hex_value(c: u8) -> u8 { if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 } }
+
+/// Escapes text as `encodeURI` does.
+pub fn encode_uri(s: [u8], mut out: std.bytes.Bytes) {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    for c in s {
+        let plain = word_char(c) || std.bytes.find(b"-.!~*'();/?:@&=+$,#", 0, 19, [c]) < 19
+        if plain {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(c >> 4).to_u64()])
+            out.push_byte(hex[(c & 15).to_u64()])
+        }
+    }
+}
+
+/// Interns the ids that attribute `a` refers to, appending them to `out`.
+pub fn find_references(mut d: Doc, a: Attr, mut out: Vec<u32>, mut scratch: std.bytes.Bytes) {
+    if a.name < NAME_COUNT && (NAME_FLAGS[a.name.to_u64()] & AT_REFERENCES) != 0 {
+        let at: u64 = 0
+        loop {
+            let .Some((from, to, end)) = next_url_reference(d.text(a.value), at) else { return }
+            decode_uri(d.text(a.value)[from..to], mut scratch)
+            out.push(d.names.intern(scratch))
+            at = end
+        }
+    }
+    if is_href(d, a.name) {
+        let v = d.text(a.value)
+        if v.len() < 2 || v[0] != '#' { return }
+        for c in v { if line_end(c) { return } }
+        decode_uri(v[1..], mut scratch)
+        out.push(d.names.intern(scratch))
+    } else if a.name == N_BEGIN {
+        let v = d.text(a.value)
+        for i in 1..v.len() {
+            if v[i] == '.' && word_char(v[i - 1]) && i + 1 < v.len() && word_char(v[i + 1]) && !is_digit(v[i + 1]) && v[i + 1] != '_' {
+                let from = i
+                while from > 0 && word_char(v[from - 1]) { from -= 1 }
+                decode_uri(v[from..i], mut scratch)
+                out.push(d.names.intern(scratch))
+                return
+            }
+        }
+    }
+}
+
+/// Could following this URL run code?
+pub fn is_executable_url(s: [u8]) -> bool {
+    let t = std.bytes.Bytes.new()
+    for c in s { if c != '\t' && c != '\n' && c != '\r' { t.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+    let v = js_trim(t)
+    if starts_with(v, b"javascript:") || starts_with(v, b"vbscript:") { return true }
+    if !starts_with(v, b"data:") { return false }
+    let e: u64 = 5
+    while e < v.len() && v[e] != ';' && v[e] != ',' { e += 1 }
+    if e == v.len() { return false }
+    let m = js_trim(v[5..e])
+    std.bytes.eq(m, b"application/xhtml+xml") || std.bytes.eq(m, b"image/svg+xml") || std.bytes.eq(m, b"text/html")
+}
+
+/// Does the element itself carry a script?
+pub fn has_scripts(d: Doc, i: u32) -> bool {
+    let n = d.node(i)
+    if n.name == N_SCRIPT && n.first != NIL { return true }
+    let a = n.attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        if (name_flags(r.name) & AT_EVENT) != 0 { return true }
+        if n.name == N_A && is_href(d, r.name) && is_executable_url(d.text(r.value)) { return true }
+        a = r.next
+    }
+    false
+}
+
+/// Does any style rule select by attribute `name` (`class` and `id` included)?
+pub fn selects_by_attr(sheet: Sheet, name: u32) -> bool {
+    for p in sheet.parts { if p is .Attribute { name: n, .. } { if n == name { return true } } }
+    false
+}
+
+/// Orders texts by their bytes.
+pub fn compare_bytes(a: [u8], b: [u8]) -> Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}

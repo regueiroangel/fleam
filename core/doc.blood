@@ -1,0 +1,272 @@
+/// The document tree. Every text is an offset range into one growing buffer and every node is a
+/// small copyable record, so parsing allocates only a handful of vectors.
+namespace fleam
+
+/// No node, attribute or name.
+pub const NIL: u32 = 0xffff_ffff
+
+@derive(Copy, Eq)
+pub struct Span { pub off: u32, pub len: u32 }
+
+@derive(Copy, Eq)
+pub enum Kind { Root, Element, Text, Cdata, Comment, Doctype, Instruction }
+
+@derive(Copy)
+pub struct Node {
+    pub kind: Kind
+    /// Element or processing-instruction name.
+    pub name: u32
+    pub parent: u32
+    pub prev: u32
+    pub next: u32
+    pub first: u32
+    pub last: u32
+    /// First attribute; attributes form a list in document order.
+    pub attr: u32
+    pub text: Span
+}
+
+@derive(Copy)
+pub struct Attr { pub name: u32, pub next: u32, pub value: Span }
+
+pub struct Doc {
+    pub buf: std.bytes.Bytes
+    pub nodes: Vec<Node>
+    pub attrs: Vec<Attr>
+    pub names: Names
+}
+
+/// Names outside the generated table, numbered from `NAME_COUNT`.
+pub struct Names {
+    pub text: std.bytes.Bytes
+    pub spans: Vec<Span>
+    pub table: Vec<u32>
+}
+
+@inline @overflow(wrap)
+priv fn hash_name(s: [u8]) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    for c in s { h = (h ^ c.to_u32()) * 0x0100_0193 }
+    h ^ (h >> 15)
+}
+
+/// The generated id of `s`, or `NIL`.
+priv fn find_static(s: [u8], h: u32) -> u32 {
+    let p = h & NAME_TABLE_MASK
+    loop {
+        let e = NAME_TABLE[p.to_u64()].to_u32()
+        if e == 0 { return NIL }
+        let i = (e - 1).to_u64()
+        let a = NAME_OFFS[i].to_u64()
+        let b = NAME_OFFS[i + 1].to_u64()
+        if b - a == s.len() && std.bytes.eq(NAME_TEXT[a..b], s) { return e - 1 }
+        p = (p + 1) & NAME_TABLE_MASK
+    }
+}
+
+/// `text` starts with the generated names, so every id is a range of it.
+pub fn Names.new() -> Names {
+    let text = std.bytes.Bytes.with_capacity(NAME_TEXT.len() + 256)
+    text.push_bytes(NAME_TEXT)
+    Names { text, spans: [], table: [] }
+}
+
+/// Forgets the names of the last document.
+pub fn Names.reset(mut n: Names) {
+    n.text.truncate(NAME_TEXT.len())
+    n.spans.clear()
+    n.table.clear()
+}
+
+/// The id of `s`, or `NIL` when no name in the document spells it.
+pub fn Names.find(n: Names, s: [u8]) -> u32 {
+    let h = hash_name(s)
+    let id = find_static(s, h)
+    if id != NIL || n.table.len() == 0 { return id }
+    let mask = n.table.len() - 1
+    let p = h.to_u64() & mask
+    loop {
+        let e = n.table[p]
+        if e == 0 { return NIL }
+        let sp = n.spans[(e - 1).to_u64()]
+        if std.bytes.eq(n.text.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64()), s) { return NAME_COUNT + e - 1 }
+        p = (p + 1) & mask
+    }
+}
+
+/// The id of `s`, adding it when it is new.
+pub fn Names.intern(mut n: Names, s: [u8]) -> u32 {
+    let id = n.find(s)
+    if id != NIL { return id }
+    if (n.spans.len() + 1) * 2 > n.table.len() {
+        let size: u64 = if n.table.len() == 0 { 32 } else { n.table.len() * 2 }
+        n.table = Vec.filled(size, 0u32)
+        for i in 0..n.spans.len() {
+            let sp = n.spans[i]
+            let p = hash_name(n.text.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())).to_u64() & (size - 1)
+            while n.table[p] != 0 { p = (p + 1) & (size - 1) }
+            n.table[p] = i.to_u32() + 1
+        }
+    }
+    let mask = n.table.len() - 1
+    let p = hash_name(s).to_u64() & mask
+    while n.table[p] != 0 { p = (p + 1) & mask }
+    n.spans.push(Span { off: n.text.len().to_u32(), len: s.len().to_u32() })
+    n.text.push_bytes(s)
+    n.table[p] = n.spans.len().to_u32()
+    NAME_COUNT + n.spans.len().to_u32() - 1
+}
+
+pub fn Names.text_of(n: Names, id: u32) -> [u8] from { n } {
+    let i = id.to_u64()
+    if id < NAME_COUNT {
+        n.text.view_range(NAME_OFFS[i].to_u64(), NAME_OFFS[i + 1].to_u64())
+    } else {
+        let sp = n.spans[(id - NAME_COUNT).to_u64()]
+        n.text.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())
+    }
+}
+
+/// The generated group flags of a name; none for a name outside the table.
+@inline
+pub fn name_flags(id: u32) -> u32 { if id < NAME_COUNT { NAME_FLAGS[id.to_u64()] } else { 0 } }
+
+pub fn Doc.new() -> Doc {
+    let d = Doc { buf: std.bytes.Bytes.new(), nodes: [], attrs: [], names: Names.new() }
+    d.reset()
+    d
+}
+
+/// Empties the document, keeping its storage for the next file.
+pub fn Doc.reset(mut d: Doc) {
+    d.buf.clear()
+    d.nodes.clear()
+    d.attrs.clear()
+    d.names.reset()
+    d.nodes.push(Node { kind: .Root, name: NIL, parent: NIL, prev: NIL, next: NIL, first: NIL, last: NIL, attr: NIL, text: Span { off: 0, len: 0 } })
+}
+
+@inline
+pub fn Doc.node(d: Doc, i: u32) -> Node { d.nodes[i.to_u64()] }
+
+@inline
+pub fn Doc.text(d: Doc, s: Span) -> [u8] from { d } { d.buf.view_range(s.off.to_u64(), s.off.to_u64() + s.len.to_u64()) }
+
+/// Copies `s` into the document.
+pub fn Doc.add_text(mut d: Doc, s: [u8]) -> Span {
+    let off = d.buf.len().to_u32()
+    d.buf.push_bytes(s)
+    Span { off, len: s.len().to_u32() }
+}
+
+/// Adds a node as the last child of `parent`.
+pub fn Doc.append(mut d: Doc, parent: u32, kind: Kind, name: u32, text: Span) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let last = d.nodes[parent.to_u64()].last
+    d.nodes.push(Node { kind, name, parent, prev: last, next: NIL, first: NIL, last: NIL, attr: NIL, text })
+    if last == NIL { d.nodes[parent.to_u64()].first = id } else { d.nodes[last.to_u64()].next = id }
+    d.nodes[parent.to_u64()].last = id
+    id
+}
+
+/// Unlinks `i` from its parent. The node keeps its own children and siblings are unaffected.
+pub fn Doc.detach(mut d: Doc, i: u32) {
+    let n = d.nodes[i.to_u64()]
+    if n.parent == NIL { return }
+    if n.prev == NIL { d.nodes[n.parent.to_u64()].first = n.next } else { d.nodes[n.prev.to_u64()].next = n.next }
+    if n.next == NIL { d.nodes[n.parent.to_u64()].last = n.prev } else { d.nodes[n.next.to_u64()].prev = n.prev }
+    d.nodes[i.to_u64()].parent = NIL
+    d.nodes[i.to_u64()].prev = NIL
+    d.nodes[i.to_u64()].next = NIL
+}
+
+/// The attribute record of `name` on `node`, or `NIL`.
+@inline
+pub fn Doc.find_attr(d: Doc, node: u32, name: u32) -> u32 {
+    let a = d.nodes[node.to_u64()].attr
+    while a != NIL {
+        if d.attrs[a.to_u64()].name == name { return a }
+        a = d.attrs[a.to_u64()].next
+    }
+    NIL
+}
+
+@inline
+pub fn Doc.attr(d: Doc, node: u32, name: u32) -> Option<Span> {
+    let a = d.find_attr(node, name)
+    if a == NIL { .None } else { .Some(d.attrs[a.to_u64()].value) }
+}
+
+/// Sets an attribute in place, or adds it after the others.
+pub fn Doc.set_attr(mut d: Doc, node: u32, name: u32, value: Span) {
+    let last = NIL
+    let a = d.nodes[node.to_u64()].attr
+    while a != NIL {
+        if d.attrs[a.to_u64()].name == name {
+            d.attrs[a.to_u64()].value = value
+            return
+        }
+        last = a
+        a = d.attrs[a.to_u64()].next
+    }
+    let id = d.attrs.len().to_u32()
+    d.attrs.push(Attr { name, next: NIL, value })
+    if last == NIL { d.nodes[node.to_u64()].attr = id } else { d.attrs[last.to_u64()].next = id }
+}
+
+pub fn Doc.remove_attr(mut d: Doc, node: u32, name: u32) {
+    let last = NIL
+    let a = d.nodes[node.to_u64()].attr
+    while a != NIL {
+        let next = d.attrs[a.to_u64()].next
+        if d.attrs[a.to_u64()].name == name {
+            if last == NIL { d.nodes[node.to_u64()].attr = next } else { d.attrs[last.to_u64()].next = next }
+            return
+        }
+        last = a
+        a = next
+    }
+}
+
+/// Makes `kids`, in order, the children of `parent`, replacing the ones it had.
+pub fn Doc.set_children(mut d: Doc, parent: u32, kids: [u32]) {
+    let old = d.nodes[parent.to_u64()].first
+    while old != NIL {
+        let next = d.nodes[old.to_u64()].next
+        d.nodes[old.to_u64()].parent = NIL
+        d.nodes[old.to_u64()].prev = NIL
+        d.nodes[old.to_u64()].next = NIL
+        old = next
+    }
+    d.nodes[parent.to_u64()].first = NIL
+    d.nodes[parent.to_u64()].last = NIL
+    for k in kids {
+        d.detach(k)
+        let last = d.nodes[parent.to_u64()].last
+        d.nodes[k.to_u64()].parent = parent
+        d.nodes[k.to_u64()].prev = last
+        d.nodes[k.to_u64()].next = NIL
+        if last == NIL { d.nodes[parent.to_u64()].first = k } else { d.nodes[last.to_u64()].next = k }
+        d.nodes[parent.to_u64()].last = k
+    }
+}
+
+/// Replaces `i` with its children.
+pub fn Doc.unwrap(mut d: Doc, i: u32) {
+    let n = d.nodes[i.to_u64()]
+    if n.first == NIL || n.parent == NIL { return }
+    let c = n.first
+    while c != NIL {
+        d.nodes[c.to_u64()].parent = n.parent
+        c = d.nodes[c.to_u64()].next
+    }
+    d.nodes[n.first.to_u64()].prev = n.prev
+    d.nodes[n.last.to_u64()].next = n.next
+    if n.prev == NIL { d.nodes[n.parent.to_u64()].first = n.first } else { d.nodes[n.prev.to_u64()].next = n.first }
+    if n.next == NIL { d.nodes[n.parent.to_u64()].last = n.last } else { d.nodes[n.next.to_u64()].prev = n.last }
+    d.nodes[i.to_u64()].parent = NIL
+    d.nodes[i.to_u64()].prev = NIL
+    d.nodes[i.to_u64()].next = NIL
+    d.nodes[i.to_u64()].first = NIL
+    d.nodes[i.to_u64()].last = NIL
+}

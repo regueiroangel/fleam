@@ -1,0 +1,251 @@
+/// JavaScript number semantics: rounding, `toFixed`, parsing and shortest formatting.
+namespace fleam
+
+const POW10: [f64; 23] = [
+    1.0, 10.0, 100.0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
+]
+
+/// `10 ** p` for the precisions SVGO accepts.
+@inline
+pub fn pow10(p: u32) -> f64 { if p < 23 { POW10[p.to_u64()] } else { 1e22 } }
+
+/// `Math.round`: ties go towards positive infinity.
+@inline
+pub fn js_round(x: f64) -> f64 {
+    let f = x.floor()
+    if x - f >= 0.5 { f + 1.0 } else { f }
+}
+
+/// SVGO's `toFixed` helper: `Math.round(x * 10 ** p) / 10 ** p`.
+@inline
+pub fn to_fixed(x: f64, p: u32) -> f64 {
+    let m = pow10(p)
+    js_round(x * m) / m
+}
+
+@inline
+pub fn is_integer(x: f64) -> bool { x.is_finite() && x.trunc() == x }
+
+/// `Number(x.toFixed(p))`: rounds the exact binary value, half away from zero.
+pub fn js_to_fixed(x: f64, p: u32) -> f64 {
+    let m = pow10(p)
+    let t = x.abs() * m
+    if t < 1e14 {
+        let f = t.floor()
+        let d = t - f
+        if d < 0.499 || d > 0.501 {
+            let r = (if d > 0.5 { f + 1.0 } else { f }) / m
+            return if x < 0.0 { -r } else { r }
+        }
+    }
+    if !x.is_finite() || x.abs() >= 1e21 { return x }
+    let s: str = ""
+    s.push_f64(x, (if p > 18 { 18u32 } else { p }).to_u8())
+    std.num.parse_f64(s) ?? x
+}
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// XML and path white space: space, tab, CR, LF.
+@inline
+pub fn is_ws(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// A number read by `scan_number`. `end == start` means there was none.
+@derive(Copy)
+pub struct Scanned { pub value: f64, pub end: u64 }
+
+/// Reads `[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d*)?` from `at`, as SVGO's path reader does: a dangling
+/// exponent is consumed and ignored.
+pub fn scan_number(s: [u8], at: u64) -> Scanned {
+    let n = s.len()
+    let i = at
+    let neg = false
+    if i < n && (s[i] == '-' || s[i] == '+') {
+        neg = s[i] == '-'
+        i += 1
+    }
+    let start = i
+    let mant: u64 = 0
+    let digits: u64 = 0
+    let any = false
+    let frac: i64 = 0
+    while i < n && is_digit(s[i]) {
+        any = true
+        if digits < 19 {
+            mant = mant * 10 + (s[i] - '0').to_u64()
+            if mant != 0 { digits += 1 }
+        } else {
+            digits += 1
+        }
+        i += 1
+    }
+    if i < n && s[i] == '.' {
+        i += 1
+        while i < n && is_digit(s[i]) {
+            any = true
+            if digits < 19 {
+                mant = mant * 10 + (s[i] - '0').to_u64()
+                if mant != 0 { digits += 1 }
+                frac += 1
+            } else {
+                digits += 1
+            }
+            i += 1
+        }
+    }
+    if !any { return Scanned { value: 0.0, end: at } }
+    let num_end = i
+    let exp: i64 = 0
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        let eneg = false
+        if i < n && (s[i] == '-' || s[i] == '+') {
+            eneg = s[i] == '-'
+            i += 1
+        }
+        let e: i64 = 0
+        while i < n && is_digit(s[i]) {
+            if e < 100000 { e = e * 10 + (s[i] - '0').to_i64() }
+            i += 1
+            num_end = i
+        }
+        exp = if eneg { 0 - e } else { e }
+    }
+    let e10 = exp - frac
+    if digits < 19 && mant <= 9_007_199_254_740_992 && e10 >= -22 && e10 <= 22 {
+        let m = mant.to_f64()
+        let v = if e10 < 0 { m / POW10[(0 - e10).to_u64()] } else { m * POW10[e10.to_u64()] }
+        return Scanned { value: if neg { -v } else { v }, end: i }
+    }
+    let v = std.num.parse_f64_bytes(s[start..num_end]) ?? 0.0
+    Scanned { value: if neg { -v } else { v }, end: i }
+}
+
+/// `Number(text)` for text that is only a plain decimal number; `.None` for anything else.
+pub fn parse_number(s: [u8]) -> Option<f64> {
+    if s.len() == 0 { return .None }
+    let last = s[s.len() - 1]
+    let r = scan_number(s, 0)
+    if r.end != s.len() || !(is_digit(last) || last == '.') { return .None }
+    .Some(r.value)
+}
+
+/// Appends the decimal digits of `n`.
+@inline
+priv fn push_digits(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 {
+        let d = n.to_u8()
+        out.push_byte(d + '0')
+    } else {
+        out.push_u64(n)
+    }
+}
+
+/// Appends `x` as `Number.prototype.toString` prints it. With `strip`, `0.5` is `.5`.
+pub fn push_num(mut out: std.bytes.Bytes, x: f64, strip: bool) {
+    let a = x.abs()
+    if a < 1e15 {
+        let whole = a.trunc()
+        if whole == a {
+            if x < 0.0 { out.push_byte('-') }
+            push_digits(mut out, a.to_u64())
+            return
+        }
+        // At most 15 significant digits: the scaled integer is the shortest form.
+        if a < 1e9 && a >= 1e-3 {
+            let scaled = js_round(a * 1e6)
+            if scaled / 1e6 == a {
+                if x < 0.0 { out.push_byte('-') }
+                let n = scaled.to_u64()
+                let w = n / 1_000_000
+                let f = n % 1_000_000
+                if w != 0 || !strip { push_digits(mut out, w) }
+                out.push_byte('.')
+                let div: u64 = 100_000
+                while f != 0 {
+                    let d = (f / div).to_u8()
+                    out.push_byte(d + '0')
+                    f = f % div
+                    div = div / 10
+                }
+                return
+            }
+        }
+    }
+    push_num_slow(mut out, x, strip)
+}
+
+@cold
+priv fn push_num_slow(mut out: std.bytes.Bytes, x: f64, strip: bool) {
+    if x.is_nan() {
+        out.push_str("NaN")
+        return
+    }
+    if x < 0.0 { out.push_byte('-') }
+    if x.is_infinite() {
+        out.push_str("Infinity")
+        return
+    }
+    // Shortest digits, then JavaScript's layout.
+    let t: str = ""
+    t.push_f64_shortest_compact(x.abs())
+    let b: [u8] = t
+    let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+    let point: i64 = 0
+    let seen_point = false
+    let exp: i64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            seen_point = true
+        } else if c == 'e' {
+            i += 1
+            let neg = b[i] == '-'
+            if b[i] == '-' || b[i] == '+' { i += 1 }
+            let e: i64 = 0
+            while i < b.len() {
+                e = e * 10 + (b[i] - '0').to_i64()
+                i += 1
+            }
+            exp = if neg { 0 - e } else { e }
+            break
+        } else if c == '0' && digits.len() == 0 {
+            if seen_point { point -= 1 }
+        } else {
+            digits.push_byte(c)
+            if !seen_point { point += 1 }
+        }
+        i += 1
+    }
+    let end = digits.len()
+    while end > 1 && digits.byte(end - 1) == '0' { end -= 1 }
+    let d = digits.view_of()[0..end]
+    let k = end.to_i64()
+    let n = point + exp
+    if n > 21 || n < -5 {
+        out.push_byte(d[0])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_bytes(d[1..])
+        }
+        out.push_byte('e')
+        let e = n - 1
+        out.push_byte(if e < 0 { '-' } else { '+' })
+        out.push_u64(e.abs().to_u64())
+    } else if n <= 0 {
+        if !strip { out.push_byte('0') }
+        out.push_byte('.')
+        for _ in 0..(0 - n).to_u64() { out.push_byte('0') }
+        out.push_bytes(d)
+    } else if k <= n {
+        out.push_bytes(d)
+        for _ in 0..(n - k).to_u64() { out.push_byte('0') }
+    } else {
+        out.push_bytes(d[0..n.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(d[n.to_u64()..])
+    }
+}

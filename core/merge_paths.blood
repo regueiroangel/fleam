@@ -1,0 +1,524 @@
+/// SVGO's `mergePaths`: joins neighbouring paths with equal attributes that do not overlap.
+///
+/// SVGO gathers the points of the growing path again for each neighbour. Here each subpath's points
+/// and hull are kept, so long runs of paths take time in proportion to their subpaths.
+namespace fleam
+
+@derive(Copy)
+pub struct MergePaths {
+    pub force: bool = false
+    pub float_precision: i64 = 3
+    pub no_space_after_flags: bool = false
+}
+
+/// The points of one subpath, with the indexes of its extremes.
+struct SubPath { list: Vec<[f64; 2]>, min_x: u64, min_y: u64, max_x: u64, max_y: u64 }
+
+struct Outline {
+    subs: Vec<SubPath>
+    /// Hulls worked out so far, one place for each subpath.
+    hulls: Vec<Option<SubPath>>
+}
+
+priv fn SubPath.new() -> SubPath { SubPath { list: [], min_x: 0, min_y: 0, max_x: 0, max_y: 0 } }
+
+priv fn SubPath.add(mut s: SubPath, p: [f64; 2]) {
+    let n = s.list.len()
+    if n > 0 {
+        if p[1] > s.list[s.max_y][1] { s.max_y = n }
+        if p[0] > s.list[s.max_x][0] { s.max_x = n }
+        if p[1] < s.list[s.min_y][1] { s.min_y = n }
+        if p[0] < s.list[s.min_x][0] { s.min_x = n }
+    }
+    s.list.push(p)
+}
+
+@inline
+priv fn mid(a: f64, b: f64) -> f64 { 0.5 * (a + b) }
+
+/// Appends the outline of `items`, whose first command is absolute.
+priv fn add_outline(items: [PathItem], mut out: Outline) {
+    let start: [f64; 2] = [0.0, 0.0]
+    let cur: [f64; 2] = [0.0, 0.0]
+    let ctrl: [f64; 2] = [0.0, 0.0]
+    let prev: u8 = 0
+    let curves: Vec<f64> = []
+    for it in items {
+        let l = lower_cmd(it.cmd)
+        let a = it.args
+        let n = it.n.to_u64()
+        if l == 'm' {
+            out.subs.push(SubPath.new())
+            out.hulls.push(.None)
+        }
+        if l == 'z' {
+            cur = start
+            prev = l
+            continue
+        }
+        // Absolute arguments.
+        if it.cmd == l {
+            if l == 'h' {
+                a[0] += cur[0]
+            } else if l == 'v' {
+                a[0] += cur[1]
+            } else {
+                let j: u64 = if l == 'a' { 5 } else { 0 }
+                while j + 1 < n {
+                    a[j] += cur[0]
+                    a[j + 1] += cur[1]
+                    j += 2
+                }
+            }
+        }
+        let k = out.subs.len() - 1
+        let count = out.subs[k].list.len()
+        let has_base = count > 0
+        let base: [f64; 2] = if has_base { out.subs[k].list[count - 1] } else { [0.0, 0.0] }
+        match l {
+            'm' => {
+                cur = [a[0], a[1]]
+                start = cur
+            }
+            'h' => {
+                cur[0] = a[0]
+                if has_base { out.subs[k].add([a[0], base[1]]) }
+            }
+            'v' => {
+                cur[1] = a[0]
+                if has_base { out.subs[k].add([base[0], a[0]]) }
+            }
+            'q' => {
+                out.subs[k].add([a[0], a[1]])
+                ctrl = [a[2] - a[0], a[3] - a[1]]
+            }
+            't' => {
+                if has_base && (prev == 'q' || prev == 't') {
+                    let c: [f64; 2] = [base[0] + ctrl[0], base[1] + ctrl[1]]
+                    out.subs[k].add(c)
+                    ctrl = [a[0] - c[0], a[1] - c[1]]
+                }
+            }
+            'c' => {
+                if has_base { out.subs[k].add([mid(base[0], a[0]), mid(base[1], a[1])]) }
+                out.subs[k].add([mid(a[0], a[2]), mid(a[1], a[3])])
+                out.subs[k].add([mid(a[2], a[4]), mid(a[3], a[5])])
+                ctrl = [a[4] - a[2], a[5] - a[3]]
+            }
+            's' => {
+                let c = base
+                if has_base && (prev == 'c' || prev == 's') {
+                    out.subs[k].add([base[0] + 0.5 * ctrl[0], base[1] + 0.5 * ctrl[1]])
+                    c = [base[0] + ctrl[0], base[1] + ctrl[1]]
+                }
+                if has_base { out.subs[k].add([mid(c[0], a[0]), mid(c[1], a[1])]) }
+                out.subs[k].add([mid(a[0], a[2]), mid(a[1], a[3])])
+                ctrl = [a[2] - a[0], a[3] - a[1]]
+            }
+            'a' => {
+                if has_base {
+                    curves.clear()
+                    arc_to_curves(base, a, mut curves)
+                    let from = base
+                    let i: u64 = 0
+                    while i < curves.len() {
+                        let c: [f64; 6] = [curves[i] + from[0], curves[i + 1] + from[1], curves[i + 2] + from[0], curves[i + 3] + from[1], curves[i + 4] + from[0], curves[i + 5] + from[1]]
+                        out.subs[k].add([mid(from[0], c[0]), mid(from[1], c[1])])
+                        out.subs[k].add([mid(c[0], c[2]), mid(c[1], c[3])])
+                        out.subs[k].add([mid(c[2], c[4]), mid(c[3], c[5])])
+                        i += 6
+                        if i < curves.len() {
+                            from = [c[4], c[5]]
+                            out.subs[k].add(from)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if n >= 2 {
+            let p: [f64; 2] = [a[n - 2], a[n - 1]]
+            out.subs[k].add(p)
+            cur = p
+        }
+        prev = l
+    }
+}
+
+/// Cubic curves for an arc from `from`, six relative numbers each.
+priv fn arc_to_curves(from: [f64; 2], a: [f64; 7], mut out: Vec<f64>) {
+    let turn = (PI / 180.0) * or_zero(a[2])
+    let c = (-turn).cos()
+    let s = (-turn).sin()
+    let rx = a[0]
+    let ry = a[1]
+    let large = a[3]
+    let sweep = a[4]
+    // The rotated `x` feeds the rotation of `y`, as in SVGO.
+    let x1 = from[0] * c - from[1] * s
+    let y1 = x1 * s + from[1] * c
+    let x2 = a[5] * c - a[6] * s
+    let y2 = x2 * s + a[6] * c
+    let x = (x1 - x2) / 2.0
+    let y = (y1 - y2) / 2.0
+    let h = (x * x) / (rx * rx) + (y * y) / (ry * ry)
+    if h > 1.0 {
+        h = h.sqrt()
+        rx = h * rx
+        ry = h * ry
+    }
+    let rx2 = rx * rx
+    let ry2 = ry * ry
+    let k = (if large == sweep { -1.0 } else { 1.0 }) * ((rx2 * ry2 - rx2 * y * y - ry2 * x * x) / (rx2 * y * y + ry2 * x * x)).abs().sqrt()
+    let cx = (k * rx * y) / ry + (x1 + x2) / 2.0
+    let cy = (k * -ry * x) / rx + (y1 + y2) / 2.0
+    let f1 = js_to_fixed((y1 - cy) / ry, 9).asin()
+    let f2 = js_to_fixed((y2 - cy) / ry, 9).asin()
+    if x1 < cx { f1 = PI - f1 }
+    if x2 < cx { f2 = PI - f2 }
+    if f1 < 0.0 { f1 = PI * 2.0 + f1 }
+    if f2 < 0.0 { f2 = PI * 2.0 + f2 }
+    let on = sweep != 0.0 && !sweep.is_nan()
+    if on && f1 > f2 { f1 = f1 - PI * 2.0 }
+    if !on && f2 > f1 { f2 = f2 - PI * 2.0 }
+    let third = (PI * 120.0) / 180.0
+    let start = out.len()
+    let px = x1
+    let py = y1
+    loop {
+        let to = f2
+        let ex = x2
+        let ey = y2
+        let more = (f2 - f1).abs() > third
+        if more {
+            to = f1 + third * (if on && f2 > f1 { 1.0 } else { -1.0 })
+            ex = cx + rx * to.cos()
+            ey = cy + ry * to.sin()
+        }
+        let t = ((to - f1) / 4.0).tan()
+        let hx = (4.0 / 3.0) * rx * t
+        let hy = (4.0 / 3.0) * ry * t
+        out.push(-hx * f1.sin())
+        out.push(hy * f1.cos())
+        out.push(ex + hx * to.sin() - px)
+        out.push(ey - hy * to.cos() - py)
+        out.push(ex - px)
+        out.push(ey - py)
+        if !more { break }
+        f1 = to
+        px = ex
+        py = ey
+    }
+    let rc = turn.cos()
+    let rs = turn.sin()
+    let i = start
+    while i < out.len() {
+        let u = out[i]
+        let v = out[i + 1]
+        out[i] = u * rc - v * rs
+        out[i + 1] = u * rs + v * rc
+        i += 2
+    }
+}
+
+@inline
+priv fn cross(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 { (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]) }
+
+@inline
+priv fn order_points(a: [f64; 2], b: [f64; 2]) -> Ordering {
+    let k: u64 = if a[0] == b[0] { 1 } else { 0 }
+    if a[k] < b[k] { .Less } else if a[k] > b[k] { .Greater } else { .Equal }
+}
+
+/// The convex hull of a subpath, by monotone chains.
+priv fn convex_hull(s: SubPath) -> SubPath {
+    let pts: Vec<[f64; 2]> = []
+    for p in s.list { pts.push(p) }
+    pts.sort_by { a, b => order_points(a, b) }
+    let n = pts.len()
+    let lower: Vec<[f64; 2]> = []
+    let min_y: u64 = 0
+    let bottom: u64 = 0
+    for i in 0..n {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], pts[i]) <= 0.0 { lower.truncate(lower.len() - 1) }
+        if pts[i][1] < pts[min_y][1] {
+            min_y = i
+            bottom = lower.len()
+        }
+        lower.push(pts[i])
+    }
+    let upper: Vec<[f64; 2]> = []
+    let max_y: u64 = if n == 0 { 0 } else { n - 1 }
+    let top: u64 = 0
+    let i = n
+    while i > 0 {
+        i -= 1
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], pts[i]) <= 0.0 { upper.truncate(upper.len() - 1) }
+        if pts[i][1] > pts[max_y][1] {
+            max_y = i
+            top = upper.len()
+        }
+        upper.push(pts[i])
+    }
+    if upper.len() > 0 { upper.truncate(upper.len() - 1) }
+    if lower.len() > 0 { lower.truncate(lower.len() - 1) }
+    let right = lower.len()
+    for p in upper { lower.push(p) }
+    let len = lower.len()
+    SubPath { list: lower, min_x: 0, max_x: right, min_y: bottom, max_y: if len == 0 { 0 } else { (right + top) % len } }
+}
+
+@inline
+priv fn dot(a: [f64; 2], b: [f64; 2]) -> f64 { a[0] * b[0] + a[1] * b[1] }
+
+@inline
+priv fn minus(a: [f64; 2]) -> [f64; 2] { [-a[0], -a[1]] }
+
+@inline
+priv fn sub2(a: [f64; 2], b: [f64; 2]) -> [f64; 2] { [a[0] - b[0], a[1] - b[1]] }
+
+@inline
+priv fn orth(v: [f64; 2], from: [f64; 2]) -> [f64; 2] {
+    let o: [f64; 2] = [-v[1], v[0]]
+    if dot(o, minus(from)) < 0.0 { minus(o) } else { o }
+}
+
+/// The hull point farthest in direction `dir`.
+priv fn support_point(p: SubPath, dir: [f64; 2]) -> [f64; 2] {
+    let n = p.list.len()
+    let i = if dir[1] >= 0.0 { if dir[0] < 0.0 { p.max_y } else { p.max_x } } else if dir[0] < 0.0 { p.min_x } else { p.min_y }
+    let max = -1.0 / 0.0
+    // JavaScript would read past the end here; the walk wraps first.
+    if i >= n { i = 0 }
+    loop {
+        let v = dot(p.list[i], dir)
+        if !(v > max) { break }
+        max = v
+        i = (i + 1) % n
+    }
+    p.list[(if i == 0 { n } else { i }) - 1]
+}
+
+priv fn support(a: SubPath, b: SubPath, dir: [f64; 2]) -> [f64; 2] { sub2(support_point(a, dir), support_point(b, minus(dir))) }
+
+/// Do two hulls overlap? Gilbert–Johnson–Keerthi.
+priv fn hulls_overlap(a: SubPath, b: SubPath) -> bool {
+    if a.list.len() < 3 || b.list.len() < 3 { return false }
+    // The newest simplex point is `p`, before it `q` and `r`.
+    let q = support(a, b, [1.0, 0.0])
+    let r = q
+    let two = false
+    let dir = minus(q)
+    for _ in 0u64..10000 {
+        let p = support(a, b, dir)
+        if dot(dir, p) <= 0.0 { return false }
+        let ao = minus(p)
+        let ab = sub2(q, p)
+        if !two {
+            if dot(ao, ab) > 0.0 {
+                dir = orth(ab, p)
+                r = q
+                q = p
+                two = true
+            } else {
+                dir = ao
+                q = p
+            }
+            continue
+        }
+        let ac = sub2(r, p)
+        let acb = orth(ab, ac)
+        let abc = orth(ac, ab)
+        if dot(acb, ao) > 0.0 {
+            if dot(ab, ao) > 0.0 {
+                dir = acb
+                r = q
+                q = p
+            } else {
+                dir = ao
+                q = p
+                two = false
+            }
+        } else if dot(abc, ao) > 0.0 {
+            if dot(ac, ao) > 0.0 {
+                dir = abc
+                q = p
+            } else {
+                dir = ao
+                q = p
+                two = false
+            }
+        } else {
+            return true
+        }
+    }
+    true
+}
+
+/// The box around every subpath and the origin, as SVGO computes it: min x, min y, max x, max y.
+priv fn bounds(o: Outline) -> [f64; 4] {
+    let b: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for s in o.subs {
+        if s.list.len() == 0 { continue }
+        let x0 = s.list[s.min_x][0]
+        let y0 = s.list[s.min_y][1]
+        let x1 = s.list[s.max_x][0]
+        let y1 = s.list[s.max_y][1]
+        if x0 < b[0] { b[0] = x0 }
+        if y0 < b[1] { b[1] = y0 }
+        if x1 > b[2] { b[2] = x1 }
+        if y1 > b[3] { b[3] = y1 }
+    }
+    b
+}
+
+@inline
+priv fn boxes_apart(a: SubPath, b: SubPath) -> bool {
+    a.list[a.max_x][0] <= b.list[b.min_x][0] || b.list[b.max_x][0] <= a.list[a.min_x][0] || a.list[a.max_y][1] <= b.list[b.min_y][1] || b.list[b.max_y][1] <= a.list[a.min_y][1]
+}
+
+priv fn paths_overlap(mut a: Outline, mut b: Outline) -> bool {
+    let p = bounds(a)
+    let q = bounds(b)
+    if p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1] { return false }
+    let apart = true
+    for s in a.subs {
+        for t in b.subs { if !boxes_apart(s, t) {
+            apart = false
+            break
+        } }
+        if !apart { break }
+    }
+    if apart { return false }
+    for i in 0..a.subs.len() { if a.hulls[i] is .None { a.hulls[i] = .Some(convex_hull(a.subs[i])) } }
+    for i in 0..b.subs.len() { if b.hulls[i] is .None { b.hulls[i] = .Some(convex_hull(b.subs[i])) } }
+    for h in a.hulls {
+        let .Some(x) = h else { continue }
+        for g in b.hulls {
+            let .Some(y) = g else { continue }
+            if hulls_overlap(x, y) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_plain_path(d: Doc, i: u32) -> bool {
+    let n = d.node(i)
+    n.kind == .Element && n.name == N_PATH && n.first == NIL && has_attr(d, i, N_D)
+}
+
+/// Can this path not be merged into the one before it because of its style?
+priv fn is_special(d: Doc, mut sheet: Sheet, i: u32) -> bool {
+    for name in [N_MARKER_START, N_MARKER_MID, N_MARKER_END, N_CLIP_PATH, N_MASK, N_MASK_IMAGE] { if computed_style(d, mut sheet, i, name).kind != .Missing { return true } }
+    for name in [N_FILL, N_FILTER, N_STROKE] {
+        let s = computed_style(d, mut sheet, i, name)
+        if s.kind == .Static && includes_url_reference(d.text(s.value)) { return true }
+    }
+    false
+}
+
+priv fn same_attrs(d: Doc, a: u32, b: u32) -> bool {
+    let n: u64 = 0
+    let k = d.node(b).attr
+    while k != NIL {
+        let r = d.attrs[k.to_u64()]
+        n += 1
+        if r.name != N_D {
+            let .Some(v) = d.attr(a, r.name) else { return false }
+            if v.off != r.value.off && !std.bytes.eq(d.text(v), d.text(r.value)) { return false }
+        }
+        k = r.next
+    }
+    n == attr_count(d, a)
+}
+
+struct Merging {
+    /// Commands of the path being extended; empty and not `open` between runs.
+    items: Vec<PathItem>
+    order: Vec<u32>
+    outline: Outline
+    /// `items` belong to the previous child.
+    loaded: bool
+}
+
+pub fn merge_paths(mut d: Doc, o: MergePaths, mut cache: PathCache) {
+    let sheet = collect_sheet(mut d)
+    let w = Merging { items: [], order: [], outline: Outline { subs: [], hulls: [] }, loaded: false }
+    let current: Vec<PathItem> = []
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        let n = d.node(i)
+        if n.kind == .Element && n.first != n.last { merge_children(mut d, mut sheet, o, mut cache, mut w, mut current, i) }
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+/// Writes the joined commands to `node`.
+priv fn finish(mut d: Doc, o: MergePaths, mut w: Merging, node: u32, mut cache: PathCache) {
+    w.order.clear()
+    for k in 0..w.items.len() { w.order.push(k.to_u32()) }
+    let off = d.buf.len().to_u32()
+    push_path(mut d.buf, w.items, w.order, o.float_precision, o.no_space_after_flags)
+    d.set_attr(node, N_D, Span { off, len: d.buf.len().to_u32() - off })
+    cache.put(node, w.items)
+    w.loaded = false
+}
+
+priv fn merge_children(mut d: Doc, mut sheet: Sheet, o: MergePaths, mut cache: PathCache, mut w: Merging, mut current: Vec<PathItem>, parent: u32) {
+    let prev = d.node(parent).first
+    let c = d.node(prev).next
+    // The previous child holds joined commands that are not in its `d` yet.
+    let joined = false
+    let prev_plain = is_plain_path(d, prev)
+    w.loaded = false
+    while c != NIL {
+        let next = d.node(c).next
+        let plain = is_plain_path(d, c)
+        if !prev_plain || !plain || !same_attrs(d, prev, c) || is_special(d, mut sheet, c) {
+            if joined { finish(mut d, o, mut w, prev, mut cache) }
+            joined = false
+            w.loaded = false
+            prev = c
+            prev_plain = plain
+            c = next
+            continue
+        }
+        cache.load(d, c, d.attr(c, N_D) ?? Span { off: 0, len: 0 }, mut current)
+        if !w.loaded {
+            cache.load(d, prev, d.attr(prev, N_D) ?? Span { off: 0, len: 0 }, mut w.items)
+            w.outline.subs.clear()
+            w.outline.hulls.clear()
+            if !o.force { add_outline(w.items, mut w.outline) }
+            w.loaded = true
+        }
+        let next_outline = Outline { subs: [], hulls: [] }
+        if !o.force { add_outline(current, mut next_outline) }
+        if o.force || !paths_overlap(mut w.outline, mut next_outline) {
+            if w.items.len() > 0 && current.len() > 0 && lower_cmd(w.items[w.items.len() - 1].cmd) == 'm' && current[0].cmd == 'M' {
+                w.items.truncate(w.items.len() - 1)
+                if !o.force {
+                    w.outline.subs.truncate(w.outline.subs.len() - 1)
+                    w.outline.hulls.truncate(w.outline.hulls.len() - 1)
+                }
+            }
+            for it in current { w.items.push(it) }
+            for x in move next_outline.subs { w.outline.subs.push(move x) }
+            for x in move next_outline.hulls { w.outline.hulls.push(move x) }
+            joined = true
+            d.detach(c)
+            c = next
+            continue
+        }
+        // SVGO rewrites a path only when something was joined to it.
+        if joined { finish(mut d, o, mut w, prev, mut cache) }
+        joined = false
+        // The next child is compared with this one, whose commands are at hand.
+        w.items.clear()
+        for it in current { w.items.push(it) }
+        w.outline = move next_outline
+        w.loaded = true
+        prev = c
+        c = next
+    }
+    if joined { finish(mut d, o, mut w, prev, mut cache) }
+}

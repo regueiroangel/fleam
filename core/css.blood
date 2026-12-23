@@ -1,0 +1,576 @@
+/// Style sheets as SVGO reads them: rules sorted by specificity, matched against elements, and the
+/// computed value of one property at a time.
+namespace fleam
+
+@derive(Copy, Eq)
+pub enum AttrTest { Exists, Equals, Word, Dash, Prefix, Suffix, Contains, NotEquals, Never }
+
+@derive(Copy, Eq)
+pub enum Combinator { Descendant, Child, Adjacent, Sibling }
+
+@derive(Copy)
+pub enum Simple {
+    Any
+    Type(u32)
+    Attribute { name: u32, op: AttrTest, value: Span, ignore_case: bool }
+    /// A part no element matches here (a pseudo-element, or syntax outside the grammar).
+    Nothing
+    Join(Combinator)
+}
+
+@derive(Copy)
+pub struct Declaration { pub name: Span, pub value: Span, pub important: bool }
+
+@derive(Copy)
+pub struct SheetRule {
+    pub spec: [u32; 3]
+    pub dynamic: bool
+    /// Parts of the selector, left to right.
+    pub from: u32
+    pub to: u32
+    pub decl_from: u32
+    pub decl_to: u32
+}
+
+pub struct Sheet {
+    pub rules: Vec<SheetRule>
+    pub parts: Vec<Simple>
+    pub decls: Vec<Declaration>
+    /// Declarations of `style` attributes already read, by the offset of the attribute's text.
+    pub inline: Map<u32, (u32, u32)>
+    /// Each node's parent when the rules were read: SVGO keeps matching against that tree.
+    pub parents: Vec<u32>
+}
+
+@derive(Copy, Eq)
+pub enum StyleKind { Missing, Static, Dynamic }
+
+@derive(Copy)
+pub struct Style { pub kind: StyleKind, pub value: Span, pub inherited: bool }
+
+const NO_STYLE: Style = Style { kind: .Missing, value: Span { off: 0, len: 0 }, inherited: false }
+
+@inline
+priv fn css_ws(c: u8) -> bool { is_ws(c) || c == 12 }
+
+@inline
+priv fn ident_char(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '-' || c == '_' || c >= 0x80 || c == '\\' }
+
+/// Skips white space and comments.
+pub fn css_skip(s: [u8], at: u64, end: u64) -> u64 {
+    let i = at
+    while i < end {
+        if css_ws(s[i]) {
+            i += 1
+        } else if s[i] == '/' && i + 1 < end && s[i + 1] == '*' {
+            let e = std.bytes.find(s, i + 2, end, b"*/")
+            i = if e >= end { end } else { e + 2 }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// The offset just past the string, comment, bracketed group or single byte at `at`.
+pub fn css_step(s: [u8], at: u64, end: u64) -> u64 {
+    let c = s[at]
+    if c == '"' || c == '\'' {
+        let i = at + 1
+        while i < end && s[i] != c {
+            if s[i] == '\\' { i += 1 }
+            i += 1
+        }
+        return if i < end { i + 1 } else { end }
+    }
+    if c == '/' && at + 1 < end && s[at + 1] == '*' {
+        let e = std.bytes.find(s, at + 2, end, b"*/")
+        return if e >= end { end } else { e + 2 }
+    }
+    if c == '\\' { return if at + 2 < end { at + 2 } else { end } }
+    if c == '(' || c == '[' || c == '{' {
+        let close: u8 = if c == '(' { ')' } else if c == '[' { ']' } else { '}' }
+        let i = at + 1
+        while i < end && s[i] != close { i = css_step(s, i, end) }
+        return if i < end { i + 1 } else { end }
+    }
+    at + 1
+}
+
+/// Reads the declarations in `buf[from..to]`, whose text stays in the document buffer.
+pub fn read_declarations(s: [u8], from: u64, to: u64, mut out: Vec<Declaration>) {
+    let i = from
+    while i < to {
+        i = css_skip(s, i, to)
+        if i >= to { return }
+        if s[i] == ';' {
+            i += 1
+            continue
+        }
+        let name = i
+        if s[i] == '*' || s[i] == '$' || s[i] == '#' || s[i] == '&' || s[i] == '/' || s[i] == '+' { i += 1 }
+        while i < to && ident_char(s[i]) { i += 1 }
+        let name_end = i
+        i = css_skip(s, i, to)
+        if name_end == name || i >= to || s[i] != ':' {
+            while i < to && s[i] != ';' { i = css_step(s, i, to) }
+            continue
+        }
+        i += 1
+        let custom = name_end - name > 2 && s[name] == '-' && s[name + 1] == '-'
+        if !custom { i = css_skip(s, i, to) }
+        let value = i
+        while i < to && s[i] != ';' && s[i] != '!' { i = css_step(s, i, to) }
+        let value_end = i
+        while value_end > value && css_ws(s[value_end - 1]) { value_end -= 1 }
+        let important = false
+        let ok = true
+        if i < to && s[i] == '!' {
+            i = css_skip(s, i + 1, to)
+            let w = i
+            while i < to && ident_char(s[i]) { i += 1 }
+            important = i > w
+            i = css_skip(s, i, to)
+            ok = important && (i >= to || s[i] == ';')
+            while i < to && s[i] != ';' { i = css_step(s, i, to) }
+        }
+        if ok {
+            out.push(Declaration {
+                name: Span { off: name.to_u32(), len: (name_end - name).to_u32() }
+                value: Span { off: value.to_u32(), len: (value_end - value).to_u32() }
+                important
+            })
+        }
+    }
+}
+
+/// Appends the parts of one complex selector and returns its specificity and whether it had
+/// pseudo-classes, which SVGO strips before matching.
+priv fn read_selector(mut d: Doc, from: u64, to: u64, mut parts: Vec<Simple>) -> ([u32; 3], bool) {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(d.buf.view_range(from, to))
+    let s: [u8] = text
+    let spec: [u32; 3] = [0, 0, 0]
+    let pseudo = false
+    let listed = false
+    let first = parts.len()
+    let i: u64 = css_skip(s, 0, s.len())
+    let n = s.len()
+    let base = from
+    while i < n {
+        let c = s[i]
+        if css_ws(c) || c == '>' || c == '+' || c == '~' || (c == '/' && i + 1 < n && s[i + 1] == '*') {
+            let j: Combinator = .Descendant
+            let spaced = false
+            loop {
+                let k = css_skip(s, i, n)
+                if k > i { spaced = true }
+                i = k
+                if i >= n { break }
+                if s[i] == '>' {
+                    j = .Child
+                } else if s[i] == '+' {
+                    j = .Adjacent
+                } else if s[i] == '~' {
+                    j = .Sibling
+                } else {
+                    break
+                }
+                i += 1
+            }
+            if i >= n && j == .Descendant { break }
+            if spaced || j != .Descendant { parts.push(.Join(j)) }
+        } else if c == '*' {
+            parts.push(.Any)
+            i += 1
+        } else if c == '.' || c == '#' {
+            let e = i + 1
+            while e < n && ident_char(s[e]) { e = if s[e] == '\\' { e + 2 } else { e + 1 } }
+            if e > n { e = n }
+            let value = Span { off: (base + i + 1).to_u32(), len: (e - i - 1).to_u32() }
+            if c == '.' {
+                parts.push(.Attribute { name: N_CLASS, op: .Word, value, ignore_case: false })
+                spec[1] += 1
+            } else {
+                parts.push(.Attribute { name: N_ID, op: .Equals, value, ignore_case: false })
+                spec[0] += 1
+            }
+            i = e
+        } else if c == '[' {
+            let e = css_step(s, i, n)
+            parts.push(read_attr_test(mut d, s, base, i + 1, e - 1))
+            spec[1] += 1
+            i = e
+        } else if c == ':' {
+            let element = i + 1 < n && s[i + 1] == ':'
+            let e = i + (if element { 2u64 } else { 1u64 })
+            while e < n && ident_char(s[e]) { e += 1 }
+            let name = s[(if element { i + 2 } else { i + 1 })..e]
+            let called = e < n && s[e] == '('
+            if called { e = css_step(s, e, n) }
+            if element {
+                parts.push(.Nothing)
+                spec[2] += 1
+            } else {
+                pseudo = true
+                if called && !starts_with(name, b"nth-") && !eq_ignore_case(name, b"lang") { listed = true }
+                if eq_ignore_case(name, b"before") || eq_ignore_case(name, b"after") || eq_ignore_case(name, b"first-line") || eq_ignore_case(name, b"first-letter") {
+                    spec[2] += 1
+                } else if !eq_ignore_case(name, b"where") {
+                    spec[1] += 1
+                }
+            }
+            i = e
+        } else if ident_char(c) {
+            let e = i
+            while e < n && (ident_char(s[e]) || s[e] == '|') { e += 1 }
+            parts.push(.Type(d.names.intern(s[i..e])))
+            spec[2] += 1
+            i = e
+        } else {
+            parts.push(.Nothing)
+            i = css_step(s, i, n)
+        }
+    }
+    if pseudo { drop_loose_joins(mut parts, first) }
+    // Without its `:is()` or `:not()` nothing is left to match, though it may select anything. SVGO
+    // reads the selectors inside as rules of their own, which takes `:not(.a)` for `.a`.
+    if listed && parts.len() == first { parts.push(.Any) };
+    (spec, pseudo)
+}
+
+/// Removes the combinators that lost a neighbour with the pseudo-classes, as reading the selector
+/// again would: spaces at either end, or next to another combinator.
+priv fn drop_loose_joins(mut parts: Vec<Simple>, from: u64) {
+    let n = from
+    for k in from..parts.len() {
+        let p = parts[k]
+        if p is .Join(j) {
+            if n > from && parts[n - 1] is .Join(before) {
+                if before == .Descendant { parts[n - 1] = p }
+                if before == .Descendant || j == .Descendant { continue }
+            }
+            if n == from && j == .Descendant { continue }
+        }
+        parts[n] = p
+        n += 1
+    }
+    if n > from && parts[n - 1] is .Join(j) { if j == .Descendant { n -= 1 } }
+    parts.truncate(n)
+}
+
+priv fn read_attr_test(mut d: Doc, s: [u8], base: u64, from: u64, to: u64) -> Simple {
+    let i = css_skip(s, from, to)
+    let a = i
+    while i < to && (ident_char(s[i]) || s[i] == ':' || (s[i] == '|' && i + 1 < to && s[i + 1] != '=')) { i += 1 }
+    if i == a { return .Nothing }
+    let name = d.names.intern(s[a..i])
+    i = css_skip(s, i, to)
+    let none = Span { off: 0, len: 0 }
+    if i >= to { return .Attribute { name, op: .Exists, value: none, ignore_case: false } }
+    let op: AttrTest = match s[i] {
+        '=' => .Equals
+        '~' => .Word
+        '|' => .Dash
+        '^' => .Prefix
+        '$' => .Suffix
+        '*' => .Contains
+        _ => .Never
+    }
+    i += if s[i] == '=' { 1u64 } else { 2u64 }
+    i = css_skip(s, i, to)
+    if i >= to { return .Nothing }
+    let v = i
+    let ve = i
+    if s[i] == '"' || s[i] == '\'' {
+        i = css_step(s, i, to)
+        v += 1
+        ve = if i > v { i - 1 } else { v }
+    } else {
+        while i < to && ident_char(s[i]) { i += 1 }
+        ve = i
+    }
+    i = css_skip(s, i, to)
+    let ic = i < to && (s[i] == 'i' || s[i] == 'I')
+    .Attribute { name, op, value: Span { off: (base + v).to_u32(), len: (ve - v).to_u32() }, ignore_case: ic }
+}
+
+/// Does the text before `{` or `;` at `at` name a keyframes rule?
+priv fn is_keyframes(name: [u8]) -> bool {
+    std.bytes.eq(name, b"keyframes") || std.bytes.eq(name, b"-webkit-keyframes") || std.bytes.eq(name, b"-o-keyframes") || std.bytes.eq(name, b"-moz-keyframes")
+}
+
+/// Reads the rules in `d.buf[from..to]` into `sheet`.
+pub fn read_sheet(mut d: Doc, mut sheet: Sheet, from: u64, to: u64, dynamic: bool) {
+    let i = from
+    while i < to {
+        i = css_skip(d.buf, i, to)
+        if i >= to { return }
+        if to - i >= 4 && std.bytes.eq(d.buf.view_range(i, i + 4), b"<!--") {
+            i += 4
+            continue
+        }
+        if to - i >= 3 && std.bytes.eq(d.buf.view_range(i, i + 3), b"-->") {
+            i += 3
+            continue
+        }
+        let at_rule = d.buf.byte(i) == '@'
+        let start = i
+        while i < to && d.buf.byte(i) != '{' && !(at_rule && d.buf.byte(i) == ';') { i = css_step(d.buf, i, to) }
+        if i >= to { return }
+        if d.buf.byte(i) == ';' {
+            i += 1
+            continue
+        }
+        let open = i
+        i = css_step(d.buf, i, to)
+        let close = if d.buf.byte(i - 1) == '}' && i - 1 > open { i - 1 } else { i }
+        if at_rule {
+            let e = start + 1
+            while e < open && ident_char(d.buf.byte(e)) { e += 1 }
+            if !is_keyframes(d.buf.view_range(start + 1, e)) { read_sheet(mut d, mut sheet, open + 1, close, true) }
+            continue
+        }
+        let decl_from = sheet.decls.len().to_u32()
+        read_declarations(d.buf, open + 1, close, mut sheet.decls)
+        let decl_to = sheet.decls.len().to_u32()
+        let p = start
+        while p < open {
+            let e = p
+            while e < open && d.buf.byte(e) != ',' { e = css_step(d.buf, e, open) }
+            let first = sheet.parts.len().to_u32()
+            let (spec, pseudo) = read_selector(mut d, p, e, mut sheet.parts)
+            sheet.rules.push(SheetRule { spec, dynamic: dynamic || pseudo, from: first, to: sheet.parts.len().to_u32(), decl_from, decl_to })
+            p = e + 1
+        }
+    }
+}
+
+pub fn Sheet.new() -> Sheet { Sheet { rules: [], parts: [], decls: [], inline: Map.new(), parents: [] } }
+
+/// Reads every `<style>` element, sorting its rules by specificity.
+pub fn collect_sheet(mut d: Doc) -> Sheet {
+    let sheet = Sheet.new()
+    for n in d.nodes { sheet.parents.push(n.parent) }
+    let i: u32 = 0
+    loop {
+        i = next_in_tree(d, i, 0)
+        if i == NIL { break }
+        let n = d.node(i)
+        if n.kind != .Element || n.name != N_STYLE { continue }
+        if d.attr(i, N_TYPE) is .Some(t) {
+            if t.len > 0 && !std.bytes.eq(d.text(t), b"text/css") { continue }
+        }
+        let dynamic = false
+        if d.attr(i, N_MEDIA) is .Some(m) { dynamic = !std.bytes.eq(d.text(m), b"all") }
+        let c = n.first
+        while c != NIL {
+            let k = d.node(c)
+            if k.kind == .Text || k.kind == .Cdata {
+                read_sheet(mut d, mut sheet, k.text.off.to_u64(), (k.text.off + k.text.len).to_u64(), dynamic)
+            }
+            c = k.next
+        }
+    }
+    sheet.rules.sort_by { a, b => compare_spec(a.spec, b.spec) }
+    sheet
+}
+
+pub fn compare_spec(a: [u32; 3], b: [u32; 3]) -> Ordering {
+    for i in 0u64..3 {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    .Equal
+}
+
+/// The node after `i` in document order within `top`, or `NIL`.
+@inline
+pub fn next_in_tree(d: Doc, i: u32, top: u32) -> u32 {
+    let n = d.node(i)
+    if n.first != NIL { return n.first }
+    let c = i
+    while c != top && c != NIL {
+        let m = d.node(c)
+        if m.next != NIL { return m.next }
+        c = m.parent
+    }
+    NIL
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn eq_text(a: [u8], b: [u8], ignore_case: bool) -> bool {
+    if !ignore_case { return std.bytes.eq(a, b) }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower(a[i]) != lower(b[i]) { return false } }
+    true
+}
+
+priv fn test_attr(have: [u8], want: [u8], op: AttrTest, ic: bool) -> bool {
+    let h = have.len()
+    let w = want.len()
+    match op {
+        .Exists => true
+        .Equals => eq_text(have, want, ic)
+        .NotEquals => !eq_text(have, want, ic)
+        .Never => false
+        .Dash => h >= w && eq_text(have[..w], want, ic) && (h == w || have[w] == '-')
+        .Prefix => w > 0 && h >= w && eq_text(have[..w], want, ic)
+        .Suffix => w > 0 && h >= w && eq_text(have[h - w..], want, ic)
+        .Contains => {
+            if w == 0 || h < w { return false }
+            for i in 0..h - w + 1 { if eq_text(have[i..i + w], want, ic) { return true } }
+            false
+        }
+        .Word => {
+            if w == 0 { return false }
+            let i: u64 = 0
+            while i < h {
+                while i < h && css_ws(have[i]) { i += 1 }
+                let a = i
+                while i < h && !css_ws(have[i]) { i += 1 }
+                if i > a && eq_text(have[a..i], want, ic) { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn match_simple(d: Doc, i: u32, p: Simple) -> bool {
+    match p {
+        .Any => true
+        .Type(name) => d.node(i).name == name
+        .Attribute { name, op, value, ignore_case } => {
+            let a = d.find_attr(i, name)
+            if a == NIL { return op == .NotEquals }
+            test_attr(d.text(d.attrs[a.to_u64()].value), d.text(value), op, ignore_case)
+        }
+        .Nothing => false
+        .Join(_) => false
+    }
+}
+
+priv fn prev_element(d: Doc, i: u32) -> u32 {
+    let p = d.node(i).prev
+    while p != NIL && d.node(p).kind != .Element { p = d.node(p).prev }
+    p
+}
+
+/// Does element `i` match `parts[from..to]`? An empty selector matches nothing.
+pub fn matches(d: Doc, parents: [u32], i: u32, parts: [Simple], from: u64, to: u64) -> bool {
+    if from == to { return false }
+    let k = to
+    while k > from {
+        if parts[k - 1] is .Join(_) { break }
+        if !match_simple(d, i, parts[k - 1]) { return false }
+        k -= 1
+    }
+    if k == from { return true }
+    let .Join(j) = parts[k - 1] else { return false }
+    k -= 1
+    // A leading combinator has nothing on its left.
+    if k == from { return false }
+    match j {
+        .Child => {
+            let p = parents[i.to_u64()]
+            p != NIL && p != 0 && matches(d, parents, p, parts, from, k)
+        }
+        .Descendant => {
+            let p = parents[i.to_u64()]
+            while p != NIL && p != 0 {
+                if matches(d, parents, p, parts, from, k) { return true }
+                p = parents[p.to_u64()]
+            }
+            false
+        }
+        .Adjacent => {
+            let p = prev_element(d, i)
+            p != NIL && matches(d, parents, p, parts, from, k)
+        }
+        .Sibling => {
+            let p = prev_element(d, i)
+            while p != NIL {
+                if matches(d, parents, p, parts, from, k) { return true }
+                p = prev_element(d, p)
+            }
+            false
+        }
+    }
+}
+
+/// The declarations of a `style` attribute whose text is `v`, as a range of `sheet.decls`.
+pub fn inline_declarations(d: Doc, mut sheet: Sheet, v: Span) -> (u32, u32) {
+    if v.len == 0 { return (0, 0) }
+    if sheet.inline.lookup(v.off) is .Some(r) { return (r.0, r.1) }
+    let a = sheet.decls.len().to_u32()
+    read_declarations(d.buf, v.off.to_u64(), (v.off + v.len).to_u64(), mut sheet.decls)
+    let r = (a, sheet.decls.len().to_u32())
+    sheet.inline.insert(v.off, r)
+    r
+}
+
+/// The value `prop` gets on `i` itself, from its attributes, the matching rules and its `style`.
+pub fn own_style(d: Doc, mut sheet: Sheet, i: u32, prop: u32) -> Style {
+    let have = NO_STYLE
+    // An attribute, or a normal declaration: a later one replaces it.
+    let weak = false
+    if (name_flags(prop) & AT_PRESENTATION) != 0 {
+        if d.attr(i, prop) is .Some(v) {
+            have = Style { kind: .Static, value: v, inherited: false }
+            weak = true
+        }
+    }
+    let style = d.find_attr(i, N_STYLE)
+    if style == NIL && sheet.rules.len() == 0 { return have }
+    let (inline_from, inline_to) = if style == NIL { (0u32, 0u32) } else { inline_declarations(d, mut sheet, d.attrs[style.to_u64()].value) }
+    let name = d.names.text_of(prop)
+    for r in sheet.rules {
+        let tested = false
+        for k in r.decl_from..r.decl_to {
+            let dec = sheet.decls[k.to_u64()]
+            if dec.name.len.to_u64() != name.len() || !std.bytes.eq(d.text(dec.name), name) { continue }
+            if !tested {
+                if !matches(d, sheet.parents, i, sheet.parts, r.from.to_u64(), r.to.to_u64()) { break }
+                tested = true
+            }
+            if have.kind == .Dynamic { continue }
+            if r.dynamic {
+                have = Style { kind: .Dynamic, value: Span { off: 0, len: 0 }, inherited: false }
+                continue
+            }
+            if have.kind == .Missing || dec.important || weak {
+                have = Style { kind: .Static, value: dec.value, inherited: false }
+                weak = !dec.important
+            }
+        }
+    }
+    for k in inline_from..inline_to {
+        if have.kind == .Dynamic { break }
+        let dec = sheet.decls[k.to_u64()]
+        if dec.name.len.to_u64() != name.len() || !std.bytes.eq(d.text(dec.name), name) { continue }
+        if have.kind == .Missing || dec.important || weak {
+            have = Style { kind: .Static, value: dec.value, inherited: false }
+            weak = !dec.important
+        }
+    }
+    have
+}
+
+/// The computed value of `prop` on `i`, inherited from its ancestors where the property inherits.
+pub fn computed_style(d: Doc, mut sheet: Sheet, i: u32, prop: u32) -> Style {
+    let s = own_style(d, mut sheet, i, prop)
+    if s.kind != .Missing { return s }
+    let f = name_flags(prop)
+    if (f & AT_INHERITABLE) == 0 || (f & AT_NON_INHERITABLE_GROUP) != 0 { return s }
+    let p = sheet.parents[i.to_u64()]
+    while p != NIL && p != 0 {
+        s = own_style(d, mut sheet, p, prop)
+        if s.kind != .Missing { return Style { kind: s.kind, value: s.value, inherited: true } }
+        p = sheet.parents[p.to_u64()]
+    }
+    s
+}
+
+pub fn Style.is_static(s: Style, d: Doc, text: [u8]) -> bool { s.kind == .Static && std.bytes.eq(d.text(s.value), text) }

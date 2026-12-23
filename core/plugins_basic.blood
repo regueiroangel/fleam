@@ -1,0 +1,184 @@
+/// Small plugins that need no geometry or style sheet.
+namespace fleam
+
+/// SVGO's `removeComments`: drops comments, except those starting with `!` when `keep_legal`.
+pub fn remove_comments(mut d: Doc, keep_legal: bool, keep: Vec<Regex>) {
+    for i in 1u32..d.nodes.len().to_u32() {
+        let n = d.node(i)
+        if n.kind != .Comment || n.parent == NIL { continue }
+        if keep_legal && n.text.len > 0 && d.buf.byte(n.text.off.to_u64()) == '!' { continue }
+        let kept = false
+        for re in keep { if re.matches(d.text(n.text)) { kept = true } }
+        if !kept { d.detach(i) }
+    }
+}
+
+@derive(Copy)
+pub struct CleanupNumericValues {
+    pub float_precision: i64 = 3
+    pub leading_zero: bool = true
+    pub default_px: bool = true
+    pub convert_to_px: bool = true
+}
+
+/// `Number(text)` for text without surrounding space.
+pub fn js_number(s: [u8]) -> f64 {
+    if s.len() == 0 { return 0.0 }
+    if parse_number(s) is .Some(v) { return v }
+    let nan = 0.0 / 0.0
+    let signed = s[0] == '-' || s[0] == '+'
+    let body = if signed { s[1..] } else { s[0..] }
+    if std.bytes.eq(body, b"Infinity") { return if s[0] == '-' { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    if signed || s.len() < 3 || s[0] != '0' { return nan }
+    let radix: f64 = match s[1] {
+        'x' => 16.0
+        'X' => 16.0
+        'o' => 8.0
+        'O' => 8.0
+        'b' => 2.0
+        'B' => 2.0
+        _ => 0.0
+    }
+    if radix == 0.0 { return nan }
+    let v: f64 = 0.0
+    for i in 2..s.len() {
+        let c = s[i]
+        let k: u8 = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 }
+        if k.to_f64() >= radix { return nan }
+        v = v * radix + k.to_f64()
+    }
+    v
+}
+
+/// The end of a number matching `[-+]?\d*\.?\d+([eE][-+]?\d+)?` at the start of `s`, or 0.
+priv fn strict_number_end(s: [u8]) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let a = i
+    while i < n && is_digit(s[i]) { i += 1 }
+    let whole = i > a
+    if i < n && s[i] == '.' {
+        let b = i + 1
+        let j = b
+        while j < n && is_digit(s[j]) { j += 1 }
+        if j == b { return 0 }
+        i = j
+    } else if !whole {
+        return 0
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        let j = i + 1
+        if j < n && (s[j] == '-' || s[j] == '+') { j += 1 }
+        let b = j
+        while j < n && is_digit(s[j]) { j += 1 }
+        if j > b { i = j }
+    }
+    i
+}
+
+@derive(Copy, Eq)
+enum LengthUnit { None, Px, Relative, Absolute(f64), Bad }
+
+priv fn length_unit(u: [u8]) -> LengthUnit {
+    if u.len() == 0 { return .None }
+    if u.len() == 1 { return if u[0] == '%' || u[0] == 'm' { .Relative } else { .Bad } }
+    if u.len() != 2 { return .Bad }
+    if std.bytes.eq(u, b"px") { return .Px }
+    if std.bytes.eq(u, b"pt") { return .Absolute(4.0 / 3.0) }
+    if std.bytes.eq(u, b"pc") { return .Absolute(16.0) }
+    if std.bytes.eq(u, b"mm") { return .Absolute(96.0 / 25.4) }
+    if std.bytes.eq(u, b"cm") { return .Absolute(96.0 / 2.54) }
+    if std.bytes.eq(u, b"in") { return .Absolute(96.0) }
+    if std.bytes.eq(u, b"em") || std.bytes.eq(u, b"ex") || std.bytes.eq(u, b"ft") { return .Relative }
+    .Bad
+}
+
+/// SVGO's `cleanupNumericValues`: rounds attributes that are one number with an optional unit.
+pub fn cleanup_numeric_values(mut d: Doc, o: CleanupNumericValues, mut out: std.bytes.Bytes) {
+    let p: u32 = if o.float_precision < 0 { 0 } else { o.float_precision.to_u32() }
+    for i in 1u32..d.nodes.len().to_u32() {
+        let n = d.node(i)
+        if n.kind != .Element || n.parent == NIL { continue }
+        let a = n.attr
+        while a != NIL {
+            let r = d.attrs[a.to_u64()]
+            a = r.next
+            if r.name == N_VIEWBOX {
+                out.clear()
+                round_list(d.text(r.value), p, mut out)
+                if !std.bytes.eq(out, d.text(r.value)) {
+                    let v = d.add_text(out)
+                    set_value(mut d, i, r.name, v)
+                    r.value = v
+                }
+            }
+            if r.value.len == 0 || r.name == N_VERSION { continue }
+            let c = d.buf.byte(r.value.off.to_u64())
+            if !is_digit(c) && c != '.' && c != '-' && c != '+' { continue }
+            let text = d.text(r.value)
+            let end = strict_number_end(text)
+            if end == 0 { continue }
+            let unit = length_unit(text[end..])
+            if unit == .Bad { continue }
+            let v = scan_number(text[..end], 0).value
+            let num = js_to_fixed(v, p)
+            let px = unit == .Px
+            if o.convert_to_px {
+                let k = if unit is .Absolute(k) { k } else if px { 1.0 } else { 0.0 }
+                if k != 0.0 {
+                    let q = js_to_fixed(k * v, p)
+                    out.clear()
+                    push_num(mut out, q, false)
+                    if out.len() < text.len() {
+                        num = q
+                        px = true
+                    }
+                }
+            }
+            out.clear()
+            push_num(mut out, num, o.leading_zero)
+            if px {
+                if !o.default_px { out.push_str("px") }
+            } else {
+                out.push_bytes(text[end..])
+            }
+            if !std.bytes.eq(out, d.text(r.value)) {
+                let v = d.add_text(out)
+                set_value(mut d, i, r.name, v)
+            }
+        }
+    }
+}
+
+@inline
+priv fn set_value(mut d: Doc, i: u32, name: u32, v: Span) { d.set_attr(i, name, v) }
+
+/// Rounds a `viewBox` list, separating its items with one space.
+priv fn round_list(s: [u8], p: u32, mut out: std.bytes.Bytes) {
+    let t = js_trim(s)
+    let n = t.len()
+    let i: u64 = 0
+    loop {
+        let a = i
+        while i < n && t[i] != ',' && js_space_at(t, i) == 0 { i += 1 }
+        let item = t[a..i]
+        let v = js_number(item)
+        if v.is_nan() { out.push_bytes(item) } else { push_num(mut out, js_to_fixed(v, p), false) }
+        if i >= n { return }
+        // One separator: `\s,?` or `,`, then any space.
+        let sp = js_space_at(t, i)
+        if sp > 0 {
+            i += sp
+            if i < n && t[i] == ',' { i += 1 }
+        } else {
+            i += 1
+        }
+        while i < n {
+            let k = js_space_at(t, i)
+            if k == 0 { break }
+            i += k
+        }
+        out.push_byte(' ')
+    }
+}

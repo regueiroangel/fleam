@@ -1,0 +1,200 @@
+/// Path data: parsing, and writing back in SVGO's compact form.
+namespace fleam
+
+
+/// One path command. `args[..n]` are its arguments.
+@derive(Copy)
+pub struct PathItem {
+    pub cmd: u8
+    pub n: u8
+    /// Index of the curve an arc came from, or `NIL`.
+    pub curve: u32
+    pub args: [f64; 7]
+    /// Absolute position before and after the command.
+    pub base: [f64; 2]
+    pub coords: [f64; 2]
+}
+
+const ZERO7: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+@inline
+pub fn PathItem.of(cmd: u8, n: u8, args: [f64; 7]) -> PathItem { PathItem { cmd, n, curve: NIL, args, base: [0.0, 0.0], coords: [0.0, 0.0] } }
+
+/// How many arguments a command takes; 255 for a byte that is not a command.
+@inline
+pub fn path_arity(c: u8) -> u8 {
+    match c {
+        'M' => 2
+        'm' => 2
+        'L' => 2
+        'l' => 2
+        'H' => 1
+        'h' => 1
+        'V' => 1
+        'v' => 1
+        'C' => 6
+        'c' => 6
+        'S' => 4
+        's' => 4
+        'Q' => 4
+        'q' => 4
+        'T' => 2
+        't' => 2
+        'A' => 7
+        'a' => 7
+        'Z' => 0
+        'z' => 0
+        _ => 255
+    }
+}
+
+/// Reads path data up to its first error, as SVGO does. A leading `m` becomes `M`. Reading stops
+/// after `most` commands.
+pub fn parse_path(s: [u8], mut out: Vec<PathItem>, most: u64) {
+    out.clear()
+    let n = s.len()
+    let i: u64 = 0
+    let cmd: u8 = 0
+    let want: u8 = 0
+    let have: u8 = 0
+    let args = ZERO7
+    let can_comma = false
+    let had_comma = false
+    while i < n && out.len() < most {
+        let c = s[i]
+        if is_ws(c) {
+            i += 1
+            continue
+        }
+        if can_comma && c == ',' {
+            if had_comma { break }
+            had_comma = true
+            i += 1
+            continue
+        }
+        if c >= 'A' {
+            let k = path_arity(c)
+            if k == 255 || had_comma || have != 0 { break }
+            if cmd == 0 && c != 'M' && c != 'm' { break }
+            cmd = c
+            want = k
+            can_comma = false
+            if k == 0 { out.push(PathItem.of(c, 0, ZERO7)) }
+            i += 1
+            continue
+        }
+        if cmd == 0 { break }
+        let v: f64 = 0.0
+        if (cmd == 'a' || cmd == 'A') && (have == 3 || have == 4) {
+            if c == '1' {
+                v = 1.0
+            } else if c != '0' {
+                break
+            }
+            i += 1
+        } else {
+            let r = scan_number(s, i)
+            if r.end == i { break }
+            v = r.value
+            i = r.end
+        }
+        // Arguments after a closepath are read and never used.
+        if want == 0 { break }
+        args[have.to_u64()] = v
+        have += 1
+        can_comma = true
+        had_comma = false
+        if have == want {
+            if cmd == 'a' || cmd == 'A' {
+                args[0] = args[0].abs()
+                args[1] = args[1].abs()
+            }
+            out.push(PathItem.of(cmd, want, args))
+            if cmd == 'M' { cmd = 'L' } else if cmd == 'm' { cmd = 'l' }
+            have = 0
+        }
+    }
+    if out.len() > 0 && out[0].cmd == 'm' { out[0].cmd = 'M' }
+}
+
+/// How numbers are laid out in path data and lists.
+@derive(Copy)
+pub struct NumberStyle {
+    pub leading_zero: bool = true
+    pub negative_extra_space: bool = true
+    pub no_space_after_flags: bool = false
+}
+
+/// The length of `x` as `push_num` writes it.
+pub fn num_len(x: f64, strip: bool, mut scratch: std.bytes.Bytes) -> u64 {
+    let a = x.abs()
+    let sign: u64 = if x < 0.0 { 1 } else { 0 }
+    if a < 1e6 {
+        let k = a * 1e3
+        let t = k.trunc()
+        if t / 1e3 == a || (t + 1.0) / 1e3 == a {
+            let v = (if t / 1e3 == a { t } else { t + 1.0 }).to_u32()
+            let w = v / 1000
+            let f = v % 1000
+            let whole: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else if w > 0 || f == 0 || !strip { 1 } else { 0 }
+            let frac: u64 = if f == 0 { 0 } else if f % 10 != 0 { 4 } else if f % 100 != 0 { 3 } else { 2 }
+            return sign + whole + frac
+        }
+    }
+    scratch.clear()
+    push_num(mut scratch, x, strip)
+    scratch.len()
+}
+
+@inline
+priv fn is_fraction(x: f64) -> bool { x.trunc() != x }
+
+/// The length of SVGO's `cleanupOutData` for `args`.
+pub fn args_len(args: [f64], st: NumberStyle, mut scratch: std.bytes.Bytes) -> u64 {
+    let total: u64 = 0
+    let prev = 0.0
+    for i in 0..args.len() {
+        let x = args[i]
+        total += num_len(x, st.leading_zero, mut scratch)
+        let tight = i == 0 || (st.negative_extra_space && (x < 0.0 || (st.leading_zero && x > 0.0 && x < 1.0 && x >= 1e-6 && is_fraction(prev))))
+        if !tight { total += 1 }
+        prev = x
+    }
+    total
+}
+
+/// Writes `items` in the shortest layout, joining repeated commands. `precision` rounds each number
+/// unless it is negative.
+pub fn push_path(mut out: std.bytes.Bytes, items: [PathItem], order: [u32], precision: i64, no_space_after_flags: bool) {
+    if order.len() == 0 { return }
+    let cur: u8 = 0
+    let p: u32 = if precision < 0 { 0 } else { precision.to_u32() }
+    let k: u64 = 0
+    let prev = 0.0
+    for o in 0..order.len() {
+        let it: PathItem = items[order[o].to_u64()]
+        let c = it.cmd
+        let joins = o > 0 && ((cur == c && c != 'M' && c != 'm') || (cur == 'M' && c == 'L') || (cur == 'm' && c == 'l'))
+        if !joins {
+            cur = c
+            if o == 0 && order.len() > 1 {
+                let second = items[order[1].to_u64()].cmd
+                if second == 'L' { cur = 'M' } else if second == 'l' { cur = 'm' }
+            }
+            out.push_byte(cur)
+            k = 0
+        }
+        let arc = no_space_after_flags && (cur == 'a' || cur == 'A')
+        for j in 0..it.n.to_u64() {
+            let x = if precision < 0 { it.args[j] } else { to_fixed(it.args[j], p) }
+            let tight = k == 0 || x < 0.0 || (arc && (k % 7 == 4 || k % 7 == 5)) || (is_fraction(prev) && x > 0.0 && x < 1.0 && x >= 1e-6)
+            if !tight { out.push_byte(' ') }
+            push_num(mut out, x, true)
+            prev = x
+            k += 1
+        }
+    }
+}
+
+/// No limit for `parse_path`.
+pub const ALL_ITEMS: u64 = 0xffff_ffff

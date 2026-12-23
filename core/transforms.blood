@@ -1,0 +1,662 @@
+/// SVGO's `convertTransform` and the matrix math shared with `applyTransforms`.
+namespace fleam
+
+@derive(Copy, Eq)
+pub enum TransformKind { Matrix, Rotate, Scale, SkewX, SkewY, Translate }
+
+@derive(Copy)
+pub struct Transform { pub kind: TransformKind, pub n: u8, pub data: [f64; 8] }
+
+@derive(Copy)
+pub struct ConvertTransform {
+    pub convert_to_shorts: bool = true
+    /// Negative means unset.
+    pub deg_precision: i64 = -1
+    pub float_precision: i64 = 3
+    pub transform_precision: i64 = 5
+    pub matrix_to_transform: bool = true
+    pub short_translate: bool = true
+    pub short_scale: bool = true
+    pub short_rotate: bool = true
+    pub remove_useless: bool = true
+    pub collapse_into_one: bool = true
+    pub leading_zero: bool = true
+    pub negative_extra_space: bool = false
+}
+
+@derive(Copy)
+struct TransformRounding { deg: i64, float: i64, transform: i64, style: NumberStyle }
+
+const NAN: f64 = 0.0 / 0.0
+const NO_DATA: [f64; 8] = [NAN, NAN, NAN, NAN, NAN, NAN, NAN, NAN]
+
+priv fn transform_of(kind: TransformKind, xs: [f64]) -> Transform {
+    let t = Transform { kind, n: xs.len().to_u8(), data: NO_DATA }
+    for i in 0..xs.len() { t.data[i] = xs[i] }
+    t
+}
+
+priv fn kind_name(k: TransformKind) -> str {
+    match k {
+        .Matrix => "matrix"
+        .Rotate => "rotate"
+        .Scale => "scale"
+        .SkewX => "skewX"
+        .SkewY => "skewY"
+        .Translate => "translate"
+    }
+}
+
+priv fn kind_at(s: [u8], i: u64) -> Option<(TransformKind, u64)> {
+    let r = s[i..]
+    if starts_with(r, b"matrix") { return .Some((.Matrix, i + 6)) }
+    if starts_with(r, b"translate") { return .Some((.Translate, i + 9)) }
+    if starts_with(r, b"scale") { return .Some((.Scale, i + 5)) }
+    if starts_with(r, b"rotate") { return .Some((.Rotate, i + 6)) }
+    if starts_with(r, b"skewX") { return .Some((.SkewX, i + 5)) }
+    if starts_with(r, b"skewY") { return .Some((.SkewY, i + 5)) }
+    .None
+}
+
+priv fn skip_space(s: [u8], at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let k = js_space_at(s, i)
+        if k == 0 { break }
+        i += k
+    }
+    i
+}
+
+/// The end of the arguments that start at `a`, and the offset past `)`.
+priv fn arguments_end(s: [u8], a: u64) -> Option<(u64, u64)> {
+    let e = a + 1
+    while e <= s.len() {
+        if s[e - 1] == '\n' || s[e - 1] == '\r' { return .None }
+        let k = skip_space(s, e)
+        if k < s.len() && s[k] == ')' { return .Some((e, k + 1)) }
+        e += 1
+    }
+    .None
+}
+
+priv fn push_numbers(s: [u8], mut out: Vec<Transform>) {
+    if out.len() == 0 { return }
+    let k = out.len() - 1
+    let at: u64 = 0
+    loop {
+        let .Some((a, e)) = next_number(s, at) else { return }
+        let n = out[k].n.to_u64()
+        if n < 8 {
+            out[k].data[n] = scan_number(s[..e], a).value
+            out[k].n += 1
+        }
+        at = e
+    }
+}
+
+/// Reads a transform list. Text without a usable last function gives an empty list.
+pub fn parse_transforms(s: [u8], mut out: Vec<Transform>) {
+    out.clear()
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        if kind_at(s, i) is .Some((kind, e)) {
+            let k = skip_space(s, e)
+            if k < s.len() && s[k] == '(' {
+                let a = skip_space(s, k + 1)
+                if a < s.len() {
+                    if arguments_end(s, a) is .Some((b, end)) {
+                        push_numbers(s[from..i], mut out)
+                        out.push(Transform { kind, n: 0, data: NO_DATA })
+                        push_numbers(s[a..b], mut out)
+                        i = skip_space(s, end)
+                        while i < s.len() && s[i] == ',' { i = skip_space(s, i + 1) }
+                        from = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    push_numbers(s[from..], mut out)
+    if out.len() > 0 && out[out.len() - 1].n == 0 { out.clear() }
+}
+
+@inline
+priv fn or_zero(x: f64) -> f64 { if x.is_nan() { 0.0 } else { x } }
+
+@inline
+priv fn rad(deg: f64) -> f64 { (deg * PI) / 180.0 }
+
+@inline
+priv fn deg(r: f64) -> f64 { (r * 180.0) / PI }
+
+pub fn to_matrix(t: Transform) -> [f64; 6] {
+    let d = t.data
+    match t.kind {
+        .Matrix => [d[0], d[1], d[2], d[3], d[4], d[5]]
+        .Translate => [1.0, 0.0, 0.0, 1.0, d[0], or_zero(d[1])]
+        .Scale => [d[0], 0.0, 0.0, if t.n < 2 { d[0] } else { d[1] }, 0.0, 0.0]
+        .Rotate => {
+            let c = rad(d[0]).cos()
+            let s = rad(d[0]).sin()
+            let cx = or_zero(d[1])
+            let cy = or_zero(d[2]);
+            [c, s, -s, c, (1.0 - c) * cx + s * cy, (1.0 - c) * cy - s * cx]
+        }
+        .SkewX => [1.0, 0.0, rad(d[0]).tan(), 1.0, 0.0, 0.0]
+        .SkewY => [1.0, rad(d[0]).tan(), 0.0, 1.0, 0.0, 0.0]
+    }
+}
+
+pub fn multiply(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[2] * b[1]
+        a[1] * b[0] + a[3] * b[1]
+        a[0] * b[2] + a[2] * b[3]
+        a[1] * b[2] + a[3] * b[3]
+        a[0] * b[4] + a[2] * b[5] + a[4]
+        a[1] * b[4] + a[3] * b[5] + a[5]
+    ]
+}
+
+/// The product of a non-empty list.
+pub fn multiply_all(ts: [Transform]) -> [f64; 6] {
+    let m = to_matrix(ts[0])
+    for i in 1..ts.len() { m = multiply(m, to_matrix(ts[i])) }
+    m
+}
+
+/// Rounds `x` to `p` digits, or to one digit less when that is close enough.
+priv fn smart_round(x: f64, p: i64) -> f64 {
+    if p < 1 { return js_round(x) }
+    let q = p.to_u32()
+    if to_fixed(x, q) == x { return x }
+    let rounded = js_to_fixed(x, q - 1)
+    let tolerance = js_to_fixed(1.0 / pow10(q), q)
+    if js_to_fixed((rounded - x).abs(), q + 1) >= tolerance { js_to_fixed(x, q) } else { rounded }
+}
+
+priv fn round_transform(mut t: Transform, r: TransformRounding) {
+    // With 20 or more digits asked for, SVGO rounds to whole numbers.
+    let f = if r.float < 20 { r.float } else { 0 }
+    let dg = if r.float < 20 { r.deg } else { 0 }
+    let m = if r.float < 20 { r.transform } else { 0 }
+    for i in 0..t.n.to_u64() {
+        let p = match t.kind {
+            .Translate => f
+            .Rotate => if i == 0 { dg } else { f }
+            .SkewX => dg
+            .SkewY => dg
+            .Scale => m
+            .Matrix => if i < 4 { m } else { f }
+        }
+        t.data[i] = smart_round(t.data[i], p)
+    }
+}
+
+/// Writes numbers as SVGO's `cleanupOutData` does.
+pub fn push_args(mut out: std.bytes.Bytes, args: [f64], st: NumberStyle) {
+    let prev = 0.0
+    for i in 0..args.len() {
+        let x = args[i]
+        let tight = i == 0 || (st.negative_extra_space && (x < 0.0 || (st.leading_zero && x > 0.0 && x < 1.0 && x >= 1e-6 && is_fraction(prev))))
+        if !tight { out.push_byte(' ') }
+        push_num(mut out, x, st.leading_zero)
+        prev = x
+    }
+}
+
+priv fn push_transforms(mut out: std.bytes.Bytes, mut ts: Vec<Transform>, r: TransformRounding) {
+    for t in mut ts {
+        round_transform(mut t, r)
+        out.push_str(kind_name(t.kind))
+        out.push_byte('(')
+        push_args(mut out, t.data[..t.n.to_u64()], r.style)
+        out.push_byte(')')
+    }
+}
+
+/// Digits after the decimal point, and all digits, of `x` as text.
+priv fn digit_counts(x: f64, mut scratch: std.bytes.Bytes) -> (i64, i64) {
+    scratch.clear()
+    push_num(mut scratch, x, false)
+    let s: [u8] = scratch
+    let dot = index_of(s, '.')
+    let all: i64 = 0
+    for c in s { if is_digit(c) { all += 1 } };
+    (if dot == s.len() { 0 } else { (s.len() - dot - 1).to_i64() }, all)
+}
+
+priv fn define_precision(ts: [Transform], o: ConvertTransform, mut scratch: std.bytes.Bytes) -> TransformRounding {
+    let r = TransformRounding {
+        deg: o.deg_precision
+        float: o.float_precision
+        transform: o.transform_precision
+        style: NumberStyle { leading_zero: o.leading_zero, negative_extra_space: o.negative_extra_space }
+    }
+    let digits = r.transform
+    let any = false
+    let most_after: i64 = 0
+    let most: i64 = 0
+    for t in ts {
+        if t.kind != .Matrix { continue }
+        for i in 0..t.n.to_u64() {
+            if i >= 4 { break }
+            any = true
+            let (after, all) = digit_counts(t.data[i], mut scratch)
+            if after > most_after { most_after = after }
+            if all > most { most = all }
+        }
+    }
+    if any {
+        if most_after > 0 && most_after < r.transform { r.transform = most_after }
+        digits = most
+    }
+    if r.deg < 0 {
+        r.deg = if r.float < digits - 2 { r.float } else { digits - 2 }
+        if r.deg < 0 { r.deg = 0 }
+    }
+    r
+}
+
+/// `translate`, `rotate`, `scale` and `skew` steps that make up `m`, by rows (`ab`) or by columns.
+priv fn decompose(m: [f64; 6], ab: bool) -> Vec<Transform> {
+    let out: Vec<Transform> = []
+    let (a, b, c, d, e, f) = (m[0], m[1], m[2], m[3], m[4], m[5])
+    let delta = a * d - b * c
+    if delta == 0.0 { return out }
+    let r = if ab { js_hypot(a, b) } else { js_hypot(c, d) }
+    if r == 0.0 { return out }
+    if (e != 0.0 && !e.is_nan()) || (f != 0.0 && !f.is_nan()) { out.push(transform_of(.Translate, [e, f])) }
+    let sx = r
+    let sy = delta / r
+    if ab {
+        let k = a / r
+        if k != 1.0 {
+            let angle = k.acos()
+            out.push(transform_of(.Rotate, [deg(if b < 0.0 { -angle } else { angle }), 0.0, 0.0]))
+        }
+    } else {
+        let sign = if d < 0.0 { -1.0 } else { 1.0 }
+        out.push(transform_of(.Rotate, [deg(PI / 2.0 - sign * (-c / r).acos()), 0.0, 0.0]))
+        sx = delta / r
+        sy = r
+    }
+    if sx != 1.0 || sy != 1.0 { out.push(transform_of(.Scale, [sx, sy])) }
+    let k = a * c + b * d
+    if k != 0.0 && !k.is_nan() {
+        out.push(if ab { transform_of(.SkewX, [deg((k / (a * a + b * b)).atan())]) } else { transform_of(.SkewY, [deg((k / (c * c + d * d)).atan())]) })
+    }
+    out
+}
+
+priv fn is_identity(t: Transform) -> bool {
+    match t.kind {
+        .Rotate => t.data[0] == 0.0
+        .SkewX => t.data[0] == 0.0
+        .SkewY => t.data[0] == 0.0
+        .Scale => t.data[0] == 1.0 && t.data[1] == 1.0
+        .Translate => t.data[0] == 0.0 && t.data[1] == 0.0
+        .Matrix => false
+    }
+}
+
+priv fn short_scale(x: f64, y: f64) -> Transform { if x == y { transform_of(.Scale, [x]) } else { transform_of(.Scale, [x, y]) } }
+
+priv fn merge_steps(rounded: [Transform], raw: [Transform]) -> Vec<Transform> {
+    let out: Vec<Transform> = []
+    let i: u64 = 0
+    while i < rounded.len() {
+        let t = rounded[i]
+        let at = i
+        i += 1
+        if is_identity(t) { continue }
+        let d = t.data
+        match t.kind {
+            .Rotate => {
+                if d[0] == 180.0 || d[0] == -180.0 {
+                    if i < rounded.len() && rounded[i].kind == .Scale {
+                        let s = rounded[i].data
+                        out.push(short_scale(-s[0], -s[1]))
+                        i += 1
+                    } else {
+                        out.push(transform_of(.Scale, [-1.0]))
+                    }
+                } else if d[1] != 0.0 || d[2] != 0.0 {
+                    out.push(t)
+                } else {
+                    out.push(transform_of(.Rotate, [d[0]]))
+                }
+            }
+            .Scale => out.push(short_scale(d[0], d[1]))
+            .SkewX => out.push(transform_of(.SkewX, [d[0]]))
+            .SkewY => out.push(transform_of(.SkewY, [d[0]]))
+            .Translate => {
+                if i < rounded.len() && rounded[i].kind == .Rotate {
+                    let x = rounded[i].data
+                    if x[0] != 180.0 && x[0] != -180.0 && x[0] != 0.0 && x[1] == 0.0 && x[2] == 0.0 {
+                        let tx = raw[at].data[0]
+                        let ty = raw[at].data[1]
+                        let angle = raw[i].data[0]
+                        let p = 1.0 - rad(angle).cos()
+                        let q = rad(angle).sin()
+                        let cy = (p * ty + q * tx) / (p * p + q * q)
+                        let cx = (tx - q * cy) / p
+                        out.push(transform_of(.Rotate, [angle, cx, cy]))
+                        i += 1
+                        continue
+                    }
+                }
+                out.push(if d[1] != 0.0 && !d[1].is_nan() { transform_of(.Translate, [d[0], d[1]]) } else { transform_of(.Translate, [d[0]]) })
+            }
+            .Matrix => {}
+        }
+    }
+    if out.len() == 0 { out.push(transform_of(.Scale, [1.0])) }
+    out
+}
+
+/// The shortest list of steps for a matrix; the matrix itself when it has none.
+priv fn matrix_steps(t: Transform, r: TransformRounding, mut scratch: std.bytes.Bytes) -> Vec<Transform> {
+    let best: Vec<Transform> = []
+    let best_len: u64 = 0
+    let m = to_matrix(t)
+    for ab in [true, false] {
+        let raw = decompose(m, ab)
+        // An empty list is a real answer only for the identity matrix.
+        let delta = m[0] * m[3] - m[1] * m[2]
+        if raw.len() == 0 && (delta == 0.0 || (if ab { js_hypot(m[0], m[1]) } else { js_hypot(m[2], m[3]) }) == 0.0) { continue }
+        let rounded: Vec<Transform> = []
+        for x in raw {
+            let y = x
+            round_transform(mut y, r)
+            rounded.push(y)
+        }
+        let steps = merge_steps(rounded, raw)
+        scratch.clear()
+        push_transforms(mut scratch, mut steps, r)
+        if best.len() == 0 || scratch.len() < best_len {
+            best_len = scratch.len()
+            best = steps
+        }
+    }
+    if best.len() == 0 { best.push(t) }
+    best
+}
+
+priv fn to_shorts(mut ts: Vec<Transform>, o: ConvertTransform, r: TransformRounding, mut scratch: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < ts.len() {
+        if o.matrix_to_transform && ts[i].kind == .Matrix {
+            let steps = matrix_steps(ts[i], r, mut scratch)
+            scratch.clear()
+            push_transforms(mut scratch, mut steps, r)
+            let steps_len = scratch.len()
+            let own: Vec<Transform> = [ts[i]]
+            scratch.clear()
+            push_transforms(mut scratch, mut own, r)
+            ts[i] = own[0]
+            if steps_len <= scratch.len() {
+                let rest: Vec<Transform> = []
+                for k in i + 1..ts.len() { rest.push(ts[k]) }
+                ts.truncate(i)
+                for x in steps { ts.push(x) }
+                for x in rest { ts.push(x) }
+            }
+        }
+        let t = ts[i]
+        round_transform(mut t, r)
+        if o.short_translate && t.kind == .Translate && t.n == 2 && (t.data[1] == 0.0 || t.data[1].is_nan()) { t.n = 1 }
+        if o.short_scale && t.kind == .Scale && t.n == 2 && t.data[0] == t.data[1] { t.n = 1 }
+        ts[i] = t
+        if o.short_rotate && i >= 2 && t.kind == .Translate && ts[i - 1].kind == .Rotate && ts[i - 2].kind == .Translate {
+            let p = ts[i - 2].data
+            // A missing second number is `undefined`, which equals nothing once negated.
+            if p[0] == -t.data[0] && ts[i - 2].n > 1 && t.n > 1 && p[1] == -t.data[1] {
+                ts[i - 2] = transform_of(.Rotate, [ts[i - 1].data[0], p[0], p[1]])
+                for k in i + 1..ts.len() { ts[k - 2] = ts[k] }
+                ts.truncate(ts.len() - 2)
+                i -= 2
+            }
+        }
+        i += 1
+    }
+}
+
+@inline
+priv fn falsy(x: f64) -> bool { x == 0.0 || x.is_nan() }
+
+priv fn is_useless(t: Transform) -> bool {
+    let d = t.data
+    match t.kind {
+        .Rotate => falsy(d[0])
+        .Translate => (t.n == 1 && falsy(d[0])) || (falsy(d[0]) && (t.n < 2 || falsy(d[1])))
+        .SkewX => t.n == 1 && falsy(d[0])
+        .SkewY => t.n == 1 && falsy(d[0])
+        .Scale => d[0] == 1.0 && (t.n < 2 || d[1] == 1.0)
+        .Matrix => d[0] == 1.0 && d[3] == 1.0 && falsy(d[1]) && falsy(d[2]) && falsy(d[4]) && falsy(d[5])
+    }
+}
+
+pub fn convert_transforms(mut d: Doc, o: ConvertTransform, mut scratch: std.bytes.Bytes) {
+    let ts: Vec<Transform> = []
+    for i in 1u32..d.nodes.len().to_u32() {
+        if d.node(i).kind != .Element { continue }
+        for name in [N_TRANSFORM, N_GRADIENTTRANSFORM, N_PATTERNTRANSFORM] {
+            let a = d.find_attr(i, name)
+            if a == NIL { continue }
+            parse_transforms(d.text(d.attrs[a.to_u64()].value), mut ts)
+            let r = define_precision(ts, o, mut scratch)
+            if o.collapse_into_one && ts.len() > 1 {
+                let m = multiply_all(ts)
+                ts.clear()
+                ts.push(transform_of(.Matrix, m))
+            }
+            if o.convert_to_shorts {
+                to_shorts(mut ts, o, r, mut scratch)
+            } else {
+                for t in mut ts { round_transform(mut t, r) }
+            }
+            if o.remove_useless {
+                let keep: u64 = 0
+                for k in 0..ts.len() { if !is_useless(ts[k]) {
+                    ts[keep] = ts[k]
+                    keep += 1
+                } }
+                ts.truncate(keep)
+            }
+            if ts.len() == 0 {
+                d.remove_attr(i, name)
+                continue
+            }
+            scratch.clear()
+            push_transforms(mut scratch, mut ts, r)
+            if !std.bytes.eq(scratch, d.text(d.attrs[a.to_u64()].value)) { d.attrs[a.to_u64()].value = d.add_text(scratch) }
+        }
+    }
+}
+
+/// Paths whose commands are known more exactly than their `d` attribute tells.
+pub struct PathCache {
+    pub items: Vec<PathItem>
+    pub ranges: Map<u32, (u64, u64)>
+}
+
+pub fn PathCache.new() -> PathCache { PathCache { items: [], ranges: Map.new() } }
+
+pub fn PathCache.clear(mut c: PathCache) {
+    c.items.clear()
+    c.ranges.clear()
+}
+
+pub fn PathCache.put(mut c: PathCache, node: u32, items: [PathItem]) {
+    c.ranges.insert(node, (c.items.len(), c.items.len() + items.len()))
+    for it in items { c.items.push(it) }
+}
+
+/// The commands of a path: the known ones, or its `d` attribute read again.
+pub fn PathCache.load(c: PathCache, d: Doc, node: u32, value: Span, mut out: Vec<PathItem>) {
+    if c.ranges.len() > 0 {
+        if c.ranges.lookup(node) is .Some(r) {
+            out.clear()
+            for k in r.0..r.1 { out.push(c.items[k]) }
+            return
+        }
+    }
+    parse_path(d.text(value), mut out, ALL_ITEMS)
+}
+
+/// Multiplies every number in a list by `k`.
+priv fn scale_list(mut d: Doc, v: Span, k: f64) -> Span {
+    let out = std.bytes.Bytes.new()
+    let s = js_trim(d.text(v))
+    let at: u64 = 0
+    loop {
+        let .Some((a, e)) = next_number(s, at) else { break }
+        out.push_bytes(s[at..a])
+        push_num(mut out, scan_number(s[..e], a).value * k, true)
+        at = e
+    }
+    out.push_bytes(s[at..])
+    d.add_text(out)
+}
+
+/// Bakes `transform` attributes into path data, leaving the results in `cache`.
+pub fn apply_transforms(mut d: Doc, precision: i64, stroked: bool, mut cache: PathCache) {
+    let sheet = Sheet.new()
+    let ready = false
+    let ts: Vec<Transform> = []
+    let items: Vec<PathItem> = []
+    for i in 1u32..d.nodes.len().to_u32() {
+        let n = d.node(i)
+        if n.kind != .Element || n.parent == NIL { continue }
+        let .Some(path) = d.attr(i, N_D) else { continue }
+        let .Some(own) = d.attr(i, N_TRANSFORM) else { continue }
+        if own.len == 0 || has_attr(d, i, N_ID) || has_attr(d, i, N_STYLE) || has_url_reference(d, i) { continue }
+        if !ready { sheet = collect_sheet(mut d) }
+        ready = true
+        let style = own_style(d, mut sheet, i, N_TRANSFORM)
+        if style.kind == .Static && !style.is_static(d, d.text(own)) { continue }
+        let stroke = computed_style(d, mut sheet, i, N_STROKE)
+        let width = computed_style(d, mut sheet, i, N_STROKE_WIDTH)
+        if stroke.kind == .Dynamic || width.kind == .Dynamic { continue }
+        parse_transforms(d.text(own), mut ts)
+        // Without a usable function SVGO multiplies by nothing and every number becomes NaN.
+        let m = if ts.len() == 0 { [NAN, NAN, NAN, NAN, NAN, NAN] } else { multiply_all(ts) }
+        let p: u32 = if precision < 0 { 0 } else { precision.to_u32() }
+        let scale = js_to_fixed(js_hypot(m[0], m[1]), p)
+        if stroke.kind == .Static && stroke.value.len > 0 && !stroke.is_static(d, b"none") {
+            if !stroked { continue }
+            if (m[0] != m[3] || m[1] != -m[2]) && (m[0] != -m[3] || m[1] != m[2]) { continue }
+            if scale != 1.0 && !attr_is(d, i, N_VECTOR_EFFECT, b"non-scaling-stroke") {
+                let w = if width.kind == .Static && width.value.len > 0 { width.value } else { d.add_text(b"1") }
+                let v = scale_list(mut d, w, scale)
+                d.set_attr(i, N_STROKE_WIDTH, v)
+                for name in [N_STROKE_DASHOFFSET, N_STROKE_DASHARRAY] {
+                    if d.attr(i, name) is .Some(x) {
+                        let v = scale_list(mut d, x, scale)
+                        d.set_attr(i, name, v)
+                    }
+                }
+            }
+        }
+        cache.load(d, i, path, mut items)
+        transform_path(mut items, m)
+        cache.put(i, items)
+        d.remove_attr(i, N_TRANSFORM)
+    }
+}
+
+priv fn transform_path(mut items: Vec<PathItem>, m: [f64; 6]) {
+    let start: [f64; 2] = [0.0, 0.0]
+    let cur: [f64; 2] = [0.0, 0.0]
+    for i in 0..items.len() {
+        let it = items[i]
+        let c = it.cmd
+        let l = lower_cmd(c)
+        let rel = c == l
+        if l == 'z' {
+            cur = start
+            continue
+        }
+        if l == 'h' {
+            it.args[1] = if rel { 0.0 } else { cur[1] }
+            it.cmd = if rel { 'l' } else { 'L' }
+            it.n = 2
+        } else if l == 'v' {
+            it.args[1] = it.args[0]
+            it.args[0] = if rel { 0.0 } else { cur[0] }
+            it.cmd = if rel { 'l' } else { 'L' }
+            it.n = 2
+        }
+        let n = it.n.to_u64()
+        if l == 'a' { transform_arc(if rel { [0.0, 0.0] } else { cur }, mut it.args, m) }
+        cur = if rel { [cur[0] + it.args[n - 2], cur[1] + it.args[n - 1]] } else { [it.args[n - 2], it.args[n - 1]] }
+        if l == 'm' { start = cur }
+        if l == 'a' && it.args[2].abs() > 80.0 {
+            let a = it.args[0]
+            it.args[0] = it.args[1]
+            it.args[1] = a
+            it.args[2] += if it.args[2] > 0.0 { -90.0 } else { 90.0 }
+        }
+        let k: u64 = if l == 'a' { 5 } else { 0 }
+        while k + 1 < n {
+            let x = it.args[k]
+            let y = it.args[k + 1]
+            if rel {
+                it.args[k] = m[0] * x + m[2] * y
+                it.args[k + 1] = m[1] * x + m[3] * y
+            } else {
+                it.args[k] = m[0] * x + m[2] * y + m[4]
+                it.args[k + 1] = m[1] * x + m[3] * y + m[5]
+            }
+            k += 2
+        }
+        items[i] = it
+    }
+}
+
+priv fn transform_arc(cursor: [f64; 2], mut arc: [f64; 7], t: [f64; 6]) {
+    let x = arc[5] - cursor[0]
+    let y = arc[6] - cursor[1]
+    let a = arc[0]
+    let b = arc[1]
+    let rot = (arc[2] * PI) / 180.0
+    let c = rot.cos()
+    let s = rot.sin()
+    if a > 0.0 && b > 0.0 {
+        let p = x * c + y * s
+        let q = y * c - x * s
+        let h = (p * p) / (4.0 * a * a) + (q * q) / (4.0 * b * b)
+        if h > 1.0 {
+            h = h.sqrt()
+            a *= h
+            b *= h
+        }
+    }
+    let m = multiply(t, [a * c, a * s, -b * s, b * c, 0.0, 0.0])
+    let last = m[2] * m[2] + m[3] * m[3]
+    let sum = m[0] * m[0] + m[1] * m[1] + last
+    let root = js_hypot(m[0] - m[3], m[1] + m[2]) * js_hypot(m[0] + m[3], m[1] - m[2])
+    if falsy(root) {
+        arc[0] = (sum / 2.0).sqrt()
+        arc[1] = arc[0]
+        arc[2] = 0.0
+    } else {
+        let major_sqr = (sum + root) / 2.0
+        let minor_sqr = (sum - root) / 2.0
+        let major = (major_sqr - last).abs() > 1e-6
+        let sub = (if major { major_sqr } else { minor_sqr }) - last
+        let rows = m[0] * m[2] + m[1] * m[3]
+        let t1 = m[0] * sub + m[2] * rows
+        let t2 = m[1] * sub + m[3] * rows
+        arc[0] = major_sqr.sqrt()
+        arc[1] = minor_sqr.sqrt()
+        let sign = if (if major { t2 < 0.0 } else { t1 > 0.0 }) { -1.0 } else { 1.0 }
+        arc[2] = (sign * ((if major { t1 } else { t2 }) / js_hypot(t1, t2)).acos() * 180.0) / PI
+    }
+    if (t[0] < 0.0) != (t[3] < 0.0) { arc[4] = 1.0 - arc[4] }
+}

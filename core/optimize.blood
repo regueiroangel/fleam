@@ -1,0 +1,140 @@
+/// Runs a list of plugins over one SVG text.
+namespace fleam
+
+pub enum Plugin {
+    RemoveDoctype
+    RemoveXmlProcInst
+    /// Comments that start with `!`, or that a pattern matches, may stay.
+    RemoveComments { keep_legal: bool, keep: Vec<Regex> }
+    RemoveDeprecatedAttrs { remove_unsafe: bool }
+    RemoveMetadata
+    /// Extra namespaces, separated by spaces.
+    RemoveEditorsNsData { extra: str }
+    CleanupAttrs(CleanupAttrs)
+    MergeStyles
+    InlineStyles(InlineStyles)
+    MinifyStyles(MinifyStyles)
+    CleanupIds(CleanupIds)
+    RemoveUselessDefs
+    CleanupNumericValues(CleanupNumericValues)
+    ConvertColors(ConvertColors)
+    RemoveUnknownsAndDefaults(RemoveUnknownsAndDefaults)
+    RemoveNonInheritableGroupAttrs
+    RemoveUselessStrokeAndFill(RemoveUselessStrokeAndFill)
+    CleanupEnableBackground
+    RemoveHiddenElems(RemoveHiddenElems)
+    RemoveEmptyText(RemoveEmptyText)
+    ConvertShapeToPath(ConvertShapeToPath)
+    ConvertEllipseToCircle
+    MoveElemsAttrsToGroup
+    MoveGroupAttrsToElems
+    CollapseGroups
+    ConvertPathData(ConvertPathData)
+    ConvertTransform(ConvertTransform)
+    RemoveEmptyAttrs
+    RemoveEmptyContainers
+    MergePaths(MergePaths)
+    RemoveUnusedNs
+    SortAttrs(SortAttrs)
+    SortDefsChildren
+    RemoveDesc { remove_any: bool }
+}
+
+/// The plugins of `preset-default`, in the order SVGO runs them.
+pub const PRESET_DEFAULT: str = "removeDoctype removeXMLProcInst removeComments removeDeprecatedAttrs removeMetadata removeEditorsNSData cleanupAttrs mergeStyles inlineStyles minifyStyles cleanupIds removeUselessDefs cleanupNumericValues convertColors removeUnknownsAndDefaults removeNonInheritableGroupAttrs removeUselessStrokeAndFill cleanupEnableBackground removeHiddenElems removeEmptyText convertShapeToPath convertEllipseToCircle moveElemsAttrsToGroup moveGroupAttrsToElems collapseGroups convertPathData convertTransform removeEmptyAttrs removeEmptyContainers mergePaths removeUnusedNS sortAttrs sortDefsChildren removeDesc"
+
+pub struct Config {
+    pub plugins: Vec<Plugin>
+    pub js2svg: Js2Svg
+    pub multipass: bool
+    pub datauri: DataUri
+    /// What SVGO would print to the console about the configuration.
+    pub warnings: Vec<str>
+}
+
+/// Storage one thread reuses for every file it optimizes.
+pub struct Worker {
+    pub doc: Doc
+    pub path: PathWork
+    pub cache: PathCache
+    pub scratch: std.bytes.Bytes
+    pub css: CssTools
+    pub out: std.bytes.Bytes
+}
+
+pub fn Worker.new() -> Worker {
+    Worker { doc: Doc.new(), path: PathWork.new(), cache: PathCache.new(), scratch: std.bytes.Bytes.new(), css: CssTools.new(), out: std.bytes.Bytes.new() }
+}
+
+pub fn run_plugin(mut w: Worker, p: Plugin) {
+    match p {
+        .RemoveDoctype => remove_doctype(mut w.doc)
+        .RemoveXmlProcInst => remove_xml_proc_inst(mut w.doc)
+        .RemoveComments { keep_legal, keep } => remove_comments(mut w.doc, keep_legal, keep)
+        .RemoveDeprecatedAttrs { remove_unsafe } => remove_deprecated_attrs(mut w.doc, remove_unsafe)
+        .RemoveMetadata => remove_metadata(mut w.doc)
+        .RemoveEditorsNsData { extra } => remove_editors_ns_data(mut w.doc, extra)
+        .CleanupAttrs(o) => cleanup_attrs(mut w.doc, o, mut w.scratch)
+        .MergeStyles => merge_styles(mut w.doc)
+        .InlineStyles(o) => inline_styles(mut w.doc, o, mut w.css)
+        .MinifyStyles(o) => minify_styles(mut w.doc, o, mut w.css)
+        .CleanupIds(o) => cleanup_ids(mut w.doc, o)
+        .RemoveUselessDefs => remove_useless_defs(mut w.doc)
+        .CleanupNumericValues(o) => cleanup_numeric_values(mut w.doc, o, mut w.scratch)
+        .ConvertColors(o) => convert_colors(mut w.doc, o, mut w.scratch)
+        .RemoveUnknownsAndDefaults(o) => remove_unknowns_and_defaults(mut w.doc, o)
+        .RemoveNonInheritableGroupAttrs => remove_non_inheritable_group_attrs(mut w.doc)
+        .RemoveUselessStrokeAndFill(o) => remove_useless_stroke_and_fill(mut w.doc, o)
+        .CleanupEnableBackground => cleanup_enable_background(mut w.doc, mut w.css)
+        .RemoveHiddenElems(o) => remove_hidden_elems(mut w.doc, o)
+        .RemoveEmptyText(o) => remove_empty_text(mut w.doc, o)
+        .ConvertShapeToPath(o) => convert_shape_to_path(mut w.doc, o)
+        .ConvertEllipseToCircle => convert_ellipse_to_circle(mut w.doc)
+        .MoveElemsAttrsToGroup => move_elems_attrs_to_group(mut w.doc)
+        .MoveGroupAttrsToElems => move_group_attrs_to_elems(mut w.doc)
+        .CollapseGroups => collapse_groups(mut w.doc)
+        .ConvertPathData(o) => convert_path_data(mut w.doc, o, mut w.path, mut w.cache)
+        .ConvertTransform(o) => convert_transforms(mut w.doc, o, mut w.scratch)
+        .RemoveEmptyAttrs => remove_empty_attrs(mut w.doc)
+        .RemoveEmptyContainers => remove_empty_containers(mut w.doc)
+        .MergePaths(o) => merge_paths(mut w.doc, o, mut w.cache)
+        .RemoveUnusedNs => remove_unused_ns(mut w.doc)
+        .SortAttrs(o) => sort_attrs(mut w.doc, o)
+        .SortDefsChildren => sort_defs_children(mut w.doc)
+        .RemoveDesc { remove_any } => remove_desc(mut w.doc, remove_any)
+    }
+}
+
+priv fn one_pass(mut w: Worker, src: [u8], c: Config) fails { ParseError } {
+    w.doc.reset()
+    w.cache.clear()
+    w.path.curves.clear()
+    parse_svg(mut w.doc, src)?
+    for p in c.plugins { run_plugin(mut w, p) }
+    w.out.clear()
+    stringify(w.doc, c.js2svg, mut w.out)
+}
+
+/// Optimizes `src`, leaving the result in `w.out`.
+pub fn optimize(mut w: Worker, src: [u8], c: Config) fails { ParseError } {
+    one_pass(mut w, src, c)?
+    if c.multipass {
+        for _ in 1u64..10 {
+            let before = std.bytes.Bytes.new()
+            before.push_bytes(w.out)
+            one_pass(mut w, before, c)?
+            if js_length(w.out) >= js_length(before) { break }
+        }
+    }
+    to_data_uri(mut w.out, c.datauri)
+}
+
+/// The length JavaScript gives a string, which SVGO compares between passes.
+priv fn js_length(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s {
+        if b < 128 || b >= 192 { n += 1 }
+        if b >= 240 { n += 1 }
+    }
+    n
+}

@@ -1,0 +1,48 @@
+namespace fleam
+
+fn shown(x: f64, strip: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    push_num(mut b, x, strip)
+    b.to_str() ?? "?"
+}
+
+test "numbers print as in JavaScript" {
+    assert shown(0.0, false) == "0"
+    assert shown(-0.0, false) == "0"
+    assert shown(0.5, false) == "0.5"
+    assert shown(0.5, true) == ".5"
+    assert shown(-0.5, true) == "-.5"
+    assert shown(12.75, true) == "12.75"
+    assert shown(100.0, true) == "100"
+    assert shown(1e21, false) == "1e+21"
+    assert shown(123456789012345680000.0, false) == "123456789012345680000"
+    assert shown(1.5e-7, false) == "1.5e-7"
+    assert shown(0.000001, false) == "0.000001"
+    assert shown(0.00001234, true) == ".00001234"
+    assert shown(0.1 + 0.2, false) == "0.30000000000000004"
+    assert shown(1.2345678901234567e30, false) == "1.2345678901234567e+30"
+    assert shown(1000000.25, false) == "1000000.25"
+}
+
+test "rounding matches JavaScript" {
+    assert js_round(-2.5) == -2.0
+    assert js_round(2.5) == 3.0
+    assert js_round(0.49999999999999994) == 0.0
+    assert js_to_fixed(1.005, 2) == 1.0
+    assert js_to_fixed(2.5, 0) == 3.0
+    assert js_to_fixed(-2.5, 0) == -3.0
+    assert js_to_fixed(0.0005, 3) == 0.001
+    assert js_to_fixed(1.0005, 3) == 1.0
+    assert to_fixed(-0.0005, 3) == 0.0
+}
+
+test "numbers parse" {
+    assert scan_number(b"-1.5e2,", 0).value == -150.0
+    assert scan_number(b"-1.5e2,", 0).end == 6
+    assert scan_number(b"1e", 0).end == 2
+    assert scan_number(b"-", 0).end == 0
+    assert scan_number(b".5.5", 0).end == 2
+    assert parse_number(b"5.").is_some()
+    assert parse_number(b"5px").is_none()
+    assert (parse_number(b"0.1234567890123456789") ?? 0.0) == 0.12345678901234568
+}

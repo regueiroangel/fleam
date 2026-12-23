@@ -1,0 +1,237 @@
+/// Plugins that move attributes between groups and their children, or drop groups.
+namespace fleam
+
+pub fn move_elems_attrs_to_group(mut d: Doc) {
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if is_named(d, i, N_STYLE) { return }
+        i = next_in_tree(d, i, 0)
+    }
+    move_up(mut d, 0)
+}
+
+priv fn move_up(mut d: Doc, parent: u32) {
+    let c = d.node(parent).first
+    while c != NIL {
+        if d.node(c).kind == .Element {
+            move_up(mut d, c)
+            if d.node(c).name == N_G && d.node(c).first != d.node(c).last { hoist(mut d, c) }
+        }
+        c = d.node(c).next
+    }
+}
+
+priv fn hoist(mut d: Doc, g: u32) {
+    let common: Vec<(u32, Span)> = []
+    let initial = true
+    let all_paths = true
+    let c = d.node(g).first
+    while c != NIL {
+        let n = d.node(c)
+        if n.kind == .Element {
+            if (name_flags(n.name) & EL_PATH) == 0 { all_paths = false }
+            if initial {
+                initial = false
+                let a = n.attr
+                while a != NIL {
+                    let r = d.attrs[a.to_u64()]
+                    if (name_flags(r.name) & AT_INHERITABLE) != 0 { common.push((r.name, r.value)) }
+                    a = r.next
+                }
+            } else {
+                let keep: u64 = 0
+                for k in 0..common.len() {
+                    let x = common[k]
+                    if d.attr(c, x.0) is .Some(v) { if std.bytes.eq(d.text(v), d.text(x.1)) {
+                        common[keep] = x
+                        keep += 1
+                    } }
+                }
+                common.truncate(keep)
+            }
+            if common.len() == 0 { return }
+        }
+        c = n.next
+    }
+    let keep_transform = all_paths || has_attr(d, g, N_FILTER) || has_attr(d, g, N_CLIP_PATH) || has_attr(d, g, N_MASK)
+    for x in common {
+        if x.0 == N_TRANSFORM {
+            if keep_transform { continue }
+            let v = x.1
+            if d.attr(g, N_TRANSFORM) is .Some(t) { v = join_texts(mut d, t, x.1) }
+            d.set_attr(g, N_TRANSFORM, v)
+        } else {
+            d.set_attr(g, x.0, x.1)
+        }
+    }
+    c = d.node(g).first
+    while c != NIL {
+        if d.node(c).kind == .Element { for x in common { if x.0 != N_TRANSFORM || !keep_transform { d.remove_attr(c, x.0) } } }
+        c = d.node(c).next
+    }
+}
+
+/// Two texts of the document with a space between them.
+priv fn join_texts(mut d: Doc, a: Span, b: Span) -> Span {
+    let t = std.bytes.Bytes.new()
+    t.push_bytes(d.text(a))
+    t.push_byte(' ')
+    t.push_bytes(d.text(b))
+    d.add_text(t)
+}
+
+pub fn move_group_attrs_to_elems(mut d: Doc) {
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if is_named(d, i, N_G) && d.node(i).first != NIL { if d.attr(i, N_TRANSFORM) is .Some(t) { push_down(mut d, i, t) } }
+        i = next_in_tree(d, i, 0)
+    }
+}
+
+priv fn push_down(mut d: Doc, g: u32, t: Span) {
+    if has_url_reference(d, g) { return }
+    let c = d.node(g).first
+    while c != NIL {
+        let n = d.node(c)
+        if n.kind != .Element || !((name_flags(n.name) & EL_PATH) != 0 || n.name == N_G || n.name == N_TEXT) || has_attr(d, c, N_ID) { return }
+        c = n.next
+    }
+    c = d.node(g).first
+    while c != NIL {
+        let v = t
+        if d.attr(c, N_TRANSFORM) is .Some(own) { v = join_texts(mut d, t, own) }
+        d.set_attr(c, N_TRANSFORM, v)
+        c = d.node(c).next
+    }
+    d.remove_attr(g, N_TRANSFORM)
+}
+
+/// Does a referencing attribute of the element hold a `url(#id)`?
+pub fn has_url_reference(d: Doc, i: u32) -> bool {
+    let a = d.node(i).attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        if (name_flags(r.name) & AT_REFERENCES) != 0 && includes_url_reference(d.text(r.value)) { return true }
+        a = r.next
+    }
+    false
+}
+
+pub fn collapse_groups(mut d: Doc) {
+    let sheet = collect_sheet(mut d)
+    collapse_in(mut d, mut sheet, 0)
+}
+
+priv fn collapse_in(mut d: Doc, mut sheet: Sheet, parent: u32) {
+    let c = d.node(parent).first
+    while c != NIL {
+        let next = d.node(c).next
+        if d.node(c).kind == .Element {
+            collapse_in(mut d, mut sheet, c)
+            if parent != 0 && d.node(parent).name != N_SWITCH && d.node(c).name == N_G && d.node(c).first != NIL { collapse(mut d, mut sheet, c) }
+        }
+        c = next
+    }
+}
+
+priv fn has_animated_attr(d: Doc, i: u32, name: [u8]) -> bool {
+    let n = d.node(i)
+    if n.kind != .Element { return false }
+    if (name_flags(n.name) & EL_ANIMATION) != 0 && attr_is(d, i, N_ATTRIBUTENAME, name) { return true }
+    let c = n.first
+    while c != NIL {
+        if has_animated_attr(d, c, name) { return true }
+        c = d.node(c).next
+    }
+    false
+}
+
+priv fn collapse(mut d: Doc, mut sheet: Sheet, g: u32) {
+    let n = d.node(g)
+    if n.attr != NIL && n.first == n.last && !push_into_child(mut d, mut sheet, g, n.first) { return }
+    if d.node(g).attr != NIL { return }
+    let c = n.first
+    while c != NIL {
+        if d.node(c).kind == .Element && (name_flags(d.node(c).name) & EL_ANIMATION) != 0 { return }
+        c = d.node(c).next
+    }
+    d.unwrap(g)
+}
+
+/// Moves the attributes of `g` to its only child if nothing changes by it. `false` when the group
+/// has to stay as it is.
+priv fn push_into_child(mut d: Doc, mut sheet: Sheet, g: u32, child: u32) -> bool {
+    if d.node(child).kind != .Element || has_attr(d, child, N_ID) { return true }
+    if own_style(d, mut sheet, g, N_FILTER).kind != .Missing || has_attr(d, g, N_FILTER) { return true }
+    if has_attr(d, g, N_CLASS) && has_attr(d, child, N_CLASS) { return true }
+    if (has_attr(d, g, N_CLIP_PATH) || has_attr(d, g, N_MASK)) && !(d.node(child).name == N_G && !has_attr(d, g, N_TRANSFORM) && !has_attr(d, child, N_TRANSFORM)) { return true }
+    let changes: Vec<(u32, Span)> = []
+    let a = d.node(g).attr
+    while a != NIL {
+        let r = d.attrs[a.to_u64()]
+        a = r.next
+        if has_animated_attr(d, child, d.names.text_of(r.name)) { return false }
+        if d.attr(child, r.name) is .Some(own) {
+            if r.name == N_TRANSFORM {
+                changes.push((r.name, join_texts(mut d, r.value, own)))
+            } else if std.bytes.eq(d.text(own), b"inherit") {
+                changes.push((r.name, r.value))
+            } else if (name_flags(r.name) & AT_INHERITABLE) == 0 && !std.bytes.eq(d.text(own), d.text(r.value)) {
+                return false
+            }
+        } else {
+            changes.push((r.name, r.value))
+        }
+    }
+    d.nodes[g.to_u64()].attr = NIL
+    for x in changes { d.set_attr(child, x.0, x.1) }
+    true
+}
+
+pub fn remove_empty_containers(mut d: Doc) {
+    let sheet = collect_sheet(mut d)
+    let uses: Vec<(u32, u32)> = []
+    let removed: Vec<u32> = []
+    let refs: Vec<u32> = []
+    let scratch = std.bytes.Bytes.new()
+    let i = next_in_tree(d, 0, 0)
+    while i != NIL {
+        if is_named(d, i, N_USE) {
+            let a = d.node(i).attr
+            while a != NIL {
+                let r = d.attrs[a.to_u64()]
+                refs.clear()
+                find_references(mut d, r, mut refs, mut scratch)
+                for id in refs { uses.push((id, i)) }
+                a = r.next
+            }
+        }
+        i = next_in_tree(d, i, 0)
+    }
+    empty_in(mut d, mut sheet, 0, mut removed)
+    for id in removed { for u in uses { if u.0 == id { d.detach(u.1) } } }
+}
+
+priv fn empty_in(mut d: Doc, mut sheet: Sheet, parent: u32, mut removed: Vec<u32>) {
+    let c = d.node(parent).first
+    while c != NIL {
+        let next = d.node(c).next
+        if d.node(c).kind == .Element {
+            empty_in(mut d, mut sheet, c, mut removed)
+            let n = d.node(c)
+            let empty = n.first == NIL && n.name != N_SVG && (name_flags(n.name) & EL_CONTAINER) != 0
+                && !(n.name == N_PATTERN && n.attr != NIL) && !(n.name == N_MASK && has_attr(d, c, N_ID))
+                && !(parent != 0 && d.node(parent).name == N_SWITCH)
+            if empty && n.name == N_G { empty = !has_attr(d, c, N_FILTER) && own_style(d, mut sheet, c, N_FILTER).kind == .Missing }
+            if empty {
+                if d.attr(c, N_ID) is .Some(id) { if id.len > 0 {
+                    let t = std.bytes.Bytes.new()
+                    t.push_bytes(d.text(id))
+                    removed.push(d.names.intern(t))
+                } }
+                d.detach(c)
+            }
+        }
+        c = next
+    }
+}
