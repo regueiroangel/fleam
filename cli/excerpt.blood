@@ -1,0 +1,59 @@
+/// Shows where in a file an error is, laid out as SVGO does.
+namespace fleam.cli
+
+/// Appends the characters of `line` from `from` up to `to`, counted from 0; `blank` keeps their
+/// place with spaces.
+fn put_columns(mut out: std.bytes.Bytes, line: [u8], from: u64, to: u64, blank: bool) {
+    let k: u64 = 0
+    for b in line {
+        let starts = b < 0x80 || b >= 0xc0
+        if starts { k += 1 }
+        if k <= from || k > to { continue }
+        if !blank || b == 9 { out.push_byte(b) } else if starts { out.push_byte(' ') }
+    }
+}
+
+fn columns(line: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in line { if b < 0x80 || b >= 0xc0 { n += 1 } }
+    n
+}
+
+pub fn excerpt(src: [u8], line: u64, column: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let first = if line > 3 { line - 3 } else { 0 }
+    let left = if column > 54 { column - 54 } else { 0 }
+    let right = if column > 60 { column + 20 } else { 80 }
+    let count: u64 = 1
+    for b in src { if b == '\n' { count += 1 } }
+    let last = if line + 2 < count { line + 2 } else { count }
+    let width = "$last".len()
+    let i: u64 = 0
+    for k in 0..last {
+        let e = i
+        while e < src.len() && src[e] != '\n' { e += 1 }
+        let end = if e > i && src[e - 1] == '\r' { e - 1 } else { e }
+        if k >= first {
+            let text = src[i..end]
+            let n = columns(text)
+            let number = "${k + 1}"
+            while number.len() < width { number = " $number" }
+            let here = k + 1 == line
+            let cut = if left == 0 { "" } else if left + 1 > n { " " } else { "…" }
+            if k > first { out.push_byte('\n') }
+            out.push_str("${if here { ">" } else { " " }} $number | $cut")
+            put_columns(mut out, text, left, right, false)
+            if right + 1 < n { out.push_str("…") }
+            if here {
+                out.push_str("\n  ")
+                for _ in 0..width { out.push_byte(' ') }
+                out.push_str(" | ")
+                if cut != "" { out.push_byte(' ') }
+                put_columns(mut out, text, left, column - 1, true)
+                out.push_byte('^')
+            }
+        }
+        i = e + 1
+    }
+    std.text.from_utf8_lossy(out)
+}

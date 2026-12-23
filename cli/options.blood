@@ -1,0 +1,186 @@
+/// Reads the command line, with SVGO's options.
+namespace fleam.cli
+
+pub struct Options {
+    pub input: Vec<str>
+    pub output: Vec<str>
+    pub text: Option<str>
+    pub folder: Option<str>
+    pub precision: Option<str>
+    pub config: Option<str>
+    pub datauri: Option<str>
+    pub indent: Option<str>
+    pub eol: Option<str>
+    pub exclude: Vec<str>
+    pub threads: Option<str>
+    pub multipass: bool = false
+    pub pretty: bool = false
+    pub final_newline: bool = false
+    pub recursive: bool = false
+    pub quiet: bool = false
+    pub show_plugins: bool = false
+    pub help: bool = false
+    pub version: bool = false
+}
+
+pub struct Usage { pub message: str }
+
+pub const HELP: str = "Usage: fleam [options] [INPUT...]
+
+Optimizes SVG files with the plugins of SVGO's preset-default.
+
+Arguments:
+  INPUT                      Alias to --input
+
+Options:
+  -v, --version              output the version number
+  -i, --input <INPUT...>     Input files, \"-\" for STDIN
+  -s, --string <STRING>      Input SVG data string
+  -f, --folder <FOLDER>      Input folder, optimize and rewrite all *.svg files
+  -o, --output <OUTPUT...>   Output file or folder (by default the same as the input), \"-\" for STDOUT
+  -p, --precision <INTEGER>  Set number of digits in the fractional part, overrides plugins params
+  --config <CONFIG>          Custom config file: .js, .mjs, .cjs or .json, read without running JavaScript
+  --datauri <FORMAT>         Output as Data URI string (base64), URI encoded (enc) or unencoded (unenc)
+  --multipass                Pass over SVGs multiple times to ensure all optimizations are applied
+  --pretty                   Make SVG pretty printed
+  --indent <INTEGER>         Indent number when pretty printing SVGs
+  --eol <EOL>                Line break to use when outputting SVG: lf, crlf
+  --final-newline            Ensure SVG ends with a line break
+  -r, --recursive            Use with '--folder'. Optimizes *.svg files in folders recursively.
+  --exclude <PATTERN...>     Use with '--folder'. Exclude files matching regular expression pattern.
+  -q, --quiet                Only output error messages, not regular status messages
+  --show-plugins             Show available plugins and exit
+  --no-color                 Accepted for compatibility: the output is always plain text
+  --threads <INTEGER>        Number of files to optimize at once (all processors by default)
+  -h, --help                 display help for command
+"
+
+/// The long spelling of a one-letter option.
+fn long_name(c: str) -> str {
+    match c {
+        "v" => "version"
+        "i" => "input"
+        "s" => "string"
+        "f" => "folder"
+        "o" => "output"
+        "p" => "precision"
+        "r" => "recursive"
+        "q" => "quiet"
+        "h" => "help"
+        _ => ""
+    }
+}
+
+/// Sets a switch; the answer is false when `name` is not one.
+fn set_switch(mut o: Options, name: str) -> bool {
+    match name {
+        "multipass" => { o.multipass = true }
+        "pretty" => { o.pretty = true }
+        "final-newline" => { o.final_newline = true }
+        "recursive" => { o.recursive = true }
+        "quiet" => { o.quiet = true }
+        "show-plugins" => { o.show_plugins = true }
+        "help" => { o.help = true }
+        "version" => { o.version = true }
+        "no-color" => {}
+        _ => return false
+    }
+    true
+}
+
+/// Sets an option that takes one value; the answer is false when `name` is not one.
+fn set_value(mut o: Options, name: str, v: str) -> bool {
+    match name {
+        "string" => { o.text = .Some(v.clone()) }
+        "folder" => { o.folder = .Some(v.clone()) }
+        "precision" => { o.precision = .Some(v.clone()) }
+        "config" => { o.config = .Some(v.clone()) }
+        "datauri" => { o.datauri = .Some(v.clone()) }
+        "indent" => { o.indent = .Some(v.clone()) }
+        "eol" => { o.eol = .Some(v.clone()) }
+        "threads" => { o.threads = .Some(v.clone()) }
+        "input" => o.input.push(v.clone())
+        "output" => o.output.push(v.clone())
+        "exclude" => o.exclude.push(v.clone())
+        _ => return false
+    }
+    true
+}
+
+fn is_list(name: str) -> bool { name == "input" || name == "output" || name == "exclude" }
+
+pub fn read_options(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options { input: [], output: [], text: .None, folder: .None, precision: .None, config: .None, datauri: .None, indent: .None, eol: .None, exclude: [], threads: .None }
+    let positional: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--" {
+            while i < args.len() {
+                positional.push(args[i].clone())
+                i += 1
+            }
+            break
+        }
+        if a == "-" || !a.starts_with("-") {
+            positional.push(a.clone())
+            continue
+        }
+        // What is left of a group such as -rq after its first letter.
+        let rest = a.clone()
+        while rest.len() > 0 {
+            let name = ""
+            let own: Option<str> = .None
+            if rest.starts_with("--") {
+                let at = rest.find("=") ?? rest.len()
+                name = rest[2..at].clone()
+                if at < rest.len() { own = .Some(rest[at + 1..].clone()) }
+                rest = ""
+            } else {
+                name = long_name(rest[1..2]).clone()
+                let left = rest[2..].clone()
+                if name == "" || set_switch(mut o, name) {
+                    if name == "" { fail Usage { message: "unknown option '$a'" } }
+                    rest = if left.len() > 0 { "-$left" } else { "" }
+                    continue
+                }
+                if left.len() > 0 { own = .Some(left.clone()) }
+                rest = ""
+            }
+            if own is .None && set_switch(mut o, name) { continue }
+            if own is .None && i < args.len() && (args[i] == "-" || !args[i].starts_with("-") || name == "indent" || name == "precision") {
+                own = .Some(args[i].clone())
+                i += 1
+            }
+            let v = own ?? ""
+            let known = set_value(mut o, name, v)
+            if !known { fail Usage { message: "unknown option '$a'" } }
+            if own is .None { fail Usage { message: "option '--$name' argument missing" } }
+            if is_list(name) {
+                while i < args.len() && (args[i] == "-" || !args[i].starts_with("-")) {
+                    let _ = set_value(mut o, name, args[i])
+                    i += 1
+                }
+            }
+        }
+    }
+    if o.input.len() == 0 { o.input = positional }
+    o
+}
+
+/// The whole number `s` starts with, as `Number.parseInt` reads it.
+pub fn leading_int(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == 9) { i += 1 }
+    let negative = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let from = i
+    let v: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        if v < 1_000_000_000 { v = v * 10 + (b[i] - '0').to_i64() }
+        i += 1
+    }
+    if i == from { .None } else if negative { .Some(-v) } else { .Some(v) }
+}
