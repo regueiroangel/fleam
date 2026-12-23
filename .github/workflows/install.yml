@@ -20,7 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: sh install.sh
-      - run: "$HOME/.local/bin/fleam" --version
+      - run: |
+          "$HOME/.local/bin/fleam" --version
 
   windows:
     runs-on: windows-latest
@@ -30,4 +31,5 @@ jobs:
       - shell: powershell
         run: Get-Content install.ps1 -Raw | Invoke-Expression
       - shell: powershell
-        run: & "$env:LOCALAPPDATA\Programs\fleam\fleam.exe" --version
+        run: |
+          & "$env:LOCALAPPDATA\Programs\fleam\fleam.exe" --version
