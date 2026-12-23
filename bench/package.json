@@ -1,0 +1,10 @@
+{
+  "name": "fleam-bench",
+  "private": true,
+  "type": "module",
+  "description": "What the comparison and benchmark scripts need. Not part of the fleam package.",
+  "dependencies": {
+    "@oxvg/wasm": "0.0.11",
+    "svgo": "4.1.0"
+  }
+}

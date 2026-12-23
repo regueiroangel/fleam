@@ -1,0 +1,16 @@
+{
+  "name": "fleam-corpus",
+  "private": true,
+  "description": "Icon packages the corpus is sampled from.",
+  "dependencies": {
+    "@tabler/icons": "3.61.0",
+    "@twemoji/svg": "15.0.0",
+    "bootstrap-icons": "1.13.2",
+    "devicon": "2.18.0",
+    "flag-icons": "7.9.0",
+    "openmoji": "17.0.0",
+    "payment-icons": "1.2.1",
+    "simple-icons": "16.41.0",
+    "weather-icons-svg": "0.0.7"
+  }
+}

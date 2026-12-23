@@ -1,0 +1,14 @@
+{
+  "optimise": {
+    "jobs": {
+      "removeComments": {},
+      "cleanupNumericValues": {
+        "floatPrecision": 3,
+        "leadingZero": true,
+        "defaultPx": true,
+        "convertToPx": true
+      },
+      "convertPathData": {}
+    }
+  }
+}
