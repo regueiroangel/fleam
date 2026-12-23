@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
-  <img src="assets/banner-light.png" alt="fleam — The output of SVGO, twelve times faster." width="820">
+  <img src="assets/banner-light.png" alt="fleam — The output of SVGO, sixteen times faster." width="820">
 </picture>
 
 <br>
@@ -16,11 +16,11 @@ fleam makes SVG files smaller. It is a port of SVGO's default preset to [Blood](
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-dark.svg">
-  <img src="assets/benchmark-light.svg" alt="Time to optimize 1290 SVG files on one thread: fleam 1.07 seconds, oxvg 3.41 seconds, SVGO 12.78 seconds" width="700">
+  <img src="assets/benchmark-light.svg" alt="Time to optimize 1290 SVG files on one thread: fleam 0.80 seconds, oxvg 3.39 seconds, SVGO 12.77 seconds" width="700">
 </picture>
 
 - **Same result.** The text matches SVGO's byte for byte on all 1293 files of the test corpus.
-- **Fast.** 12 times faster than SVGO on one thread, 75 times on sixteen. A single icon takes about a millisecond.
+- **Fast.** 16 times faster than SVGO on one thread, 108 times on sixteen. A single icon takes under 4 milliseconds.
 - **Small.** The command is a 1.4 MB file that does not need Node.js.
 - **Familiar.** It takes SVGO's options and reads `svgo.config.js`, without running it.
 
@@ -144,10 +144,10 @@ svgo.config.js:1:29: `process`, which is not a constant this file defines above:
 
 | | fleam | oxvg 0.0.11 | SVGO |
 | --- | ---: | ---: | ---: |
-| 1290 files, 1 thread | **1.07 s** | 3.41 s | 12.78 s |
-| 1290 files, 16 threads | **0.17 s** | 0.51 s | no threads |
-| Inside Node.js, 1290 files | **1.55 s** | 4.24 s | 11.8 s |
-| Peak memory, 1290 files, 1 thread | **33 MB** | 83 MB | 565 MB |
+| 1290 files, 1 thread | **0.80 s** | 3.39 s | 12.77 s |
+| 1290 files, 16 threads | **0.12 s** | 0.50 s | no threads |
+| Inside Node.js, 1290 files | **1.21 s** | 4.24 s | 11.85 s |
+| Peak memory, 1290 files, 1 thread | **33 MB** | 83 MB | 552 MB |
 | Program | **1.4 MB** | 34.7 MB | needs Node.js |
 | WebAssembly, gzip | **0.33 MB** | 2.11 MB | none |
 | Output, 1290 files (63.7 MB before) | 25.80 MB | **25.59 MB** | 25.80 MB |

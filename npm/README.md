@@ -1,6 +1,6 @@
 # fleam
 
-[SVGO](https://github.com/svg/svgo)'s default preset in WebAssembly. The same `optimize()` and the same output, about eight times faster inside Node.js.
+[SVGO](https://github.com/svg/svgo)'s default preset in WebAssembly. The same `optimize()` and the same output, about ten times faster inside Node.js.
 
 ```js
 import { optimize } from 'fleam';

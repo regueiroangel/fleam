@@ -6,13 +6,13 @@ Measured on 23 December 2026, on a Linux desktop with 16 hardware threads, with 
 
 | Work | fleam | oxvg | SVGO |
 | --- | ---: | ---: | ---: |
-| 1290 files, 1 thread | 1.07 s | 3.41 s | 12.78 s |
-| 1290 files, 16 threads | 0.17 s | 0.51 s | no threads |
-| 3 maps, 73 MB, 1 thread | 2.51 s | 9.67 s | 36.77 s |
-| 3 maps, 73 MB, 16 threads | 1.69 s | 5.41 s | no threads |
-| 1290 files inside Node.js | 1.55 s | 4.24 s | 11.8 s |
-| Loading the library in Node.js and the first file | 16 ms | 38 ms | not measured |
-| One icon, from start to end of the command | about 1 ms | 5 to 22 ms | 160 ms |
+| 1290 files, 1 thread | 0.80 s | 3.39 s | 12.77 s |
+| 1290 files, 16 threads | 0.12 s | 0.50 s | no threads |
+| 3 maps, 73 MB, 1 thread | 2.17 s | 9.68 s | 36.94 s |
+| 3 maps, 73 MB, 16 threads | 1.46 s | 5.42 s | no threads |
+| 1290 files inside Node.js | 1.21 s | 4.24 s | 11.85 s |
+| Loading the library in Node.js and the first file | 18 ms | 46 ms | not measured |
+| One icon, from start to end of the command | about 4 ms | 5 to 22 ms | 165 ms |
 
 "Inside Node.js" compares the WebAssembly packages of fleam and oxvg with SVGO as a library. oxvg also has a native package for Node.js, which is not measured here.
 
@@ -24,11 +24,11 @@ Peak resident memory of the command:
 
 | Work | fleam | oxvg | SVGO |
 | --- | ---: | ---: | ---: |
-| 1290 files, 1 thread | 33 MB | 83 MB | 565 MB |
-| 1290 files, 16 threads | 184 MB | 408 MB | no threads |
-| 3 maps, 1 thread | 857 MB | 1072 MB | 2878 MB |
-| 3 maps, 16 threads | 838 MB | 1348 MB | no threads |
-| One icon | 3.6 MB | 14.6 MB | 95 MB |
+| 1290 files, 1 thread | 33 MB | 83 MB | 552 MB |
+| 1290 files, 16 threads | 184 MB | 394 MB | no threads |
+| 3 maps, 1 thread | 856 MB | 1072 MB | 2877 MB |
+| 3 maps, 16 threads | 815 MB | 1346 MB | no threads |
+| One icon | 3.6 MB | 14.8 MB | 95 MB |
 
 On very large files fleam's advantage over oxvg is small: 20%.
 
@@ -36,9 +36,9 @@ On very large files fleam's advantage over oxvg is small: 20%.
 
 | | fleam | oxvg | SVGO |
 | --- | ---: | ---: | ---: |
-| Command | 1.35 MB | 34.66 MB | needs Node.js |
-| Command, gzip | 0.68 MB | 10.17 MB | |
-| WebAssembly | 0.95 MB | 8.84 MB | none |
+| Command | 1.39 MB | 34.66 MB | needs Node.js |
+| Command, gzip | 0.69 MB | 10.17 MB | |
+| WebAssembly | 0.96 MB | 8.84 MB | none |
 | WebAssembly, gzip | 0.33 MB | 2.11 MB | |
 
 oxvg does more: it has plugins outside the default preset, a linter and other tools. Part of its size is that.
