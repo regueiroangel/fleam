@@ -26,7 +26,7 @@ jobs:
           echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
           echo BLOOD_CC=/usr/lib/llvm-19/bin/clang >> "$GITHUB_ENV"
       - run: tools/build.sh
-      - run: node --test tests/
+      - run: node --test tests/*.test.mjs
       - run: tools/package.sh "${GITHUB_REF_NAME#v}"
       - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." dist/*
         env:

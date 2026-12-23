@@ -13,7 +13,7 @@ You need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0
 
 ```sh
 tools/build.sh         # build/fleam, build/fleam.wasm and npm/
-node --test tests/     # the command and the npm package
+node --test tests/*.test.mjs     # the command and the npm package
 blood test core        # unit tests of the core
 blood lint             # must report nothing
 npx prettier --write . # JavaScript only

@@ -33,7 +33,7 @@ jobs:
       - run: tools/build.sh
       - run: blood lint
       - run: blood test core
-      - run: node --test tests/
+      - run: node --test tests/*.test.mjs
         env:
           CHROME: google-chrome
       - run: npx --yes prettier@3.10.3 --check .
