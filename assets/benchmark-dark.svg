@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="140" viewBox="0 0 700 140" role="img" aria-label="fleam 1.07 seconds, oxvg 3.41 seconds, svgo 12.78 seconds" font-family="system-ui, sans-serif" font-size="14">
+  <g fill="#f0f6fc" font-weight="600">
+    <text x="58" y="27" text-anchor="end">fleam</text>
+    <rect x="70" y="14" width="45.4" height="18" rx="3" fill="#f0475c"/>
+    <text x="125.4" y="27">1.07 s</text>
+  </g>
+  <g fill="#f0f6fc">
+    <text x="58" y="61" text-anchor="end">oxvg</text>
+    <rect x="70" y="48" width="144.1" height="18" rx="3" fill="#59636e"/>
+    <text x="224.1" y="61">3.41 s</text>
+  </g>
+  <g fill="#f0f6fc">
+    <text x="58" y="95" text-anchor="end">svgo</text>
+    <rect x="70" y="82" width="540.0" height="18" rx="3" fill="#59636e"/>
+    <text x="620" y="95">12.78 s</text>
+  </g>
+  <text x="70" y="130" font-size="12" fill="#9198a1">Optimizing 1290 SVG files with the default preset on one thread. Less is better.</text>
+</svg>
