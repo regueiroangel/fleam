@@ -38,6 +38,8 @@ tools/build.sh
 
 The command is then in `build/fleam`. The npm package is in `npm/`: add it to a project with `npm install /path/to/fleam/npm`.
 
+To cross-compile a single `build/fleam.exe` for Windows x86-64 from Linux, run `tools/build-windows.sh`. It downloads the Windows CRT and SDK through [xwin](https://github.com/Jake-Shadle/xwin), which accepts Microsoft's license, and links the C runtime statically so the executable does not need Visual C++ Redistributable. The Windows build uses generic x86-64 code, so it also runs on CPUs without AVX2.
+
 ## Command
 
 ```sh
@@ -137,7 +139,7 @@ svgo.config.js:1:29: `process`, which is not a constant this file defines above:
 
 - **Other SVGO plugins,** such as `prefixIds`, `removeDimensions` or `removeViewBox`, or plugins of your own. fleam only has the 34 of the default preset.
 - **The smallest files.** [oxvg](https://github.com/noahbald/oxvg) writes 0.8% less on the corpus, and 19% less on three very large maps. It also visibly changes more images: 353 of 1290, against 218 for SVGO and fleam.
-- **A mature tool.** fleam is new and tested only on Linux x86-64.
+- **A mature tool.** fleam is new, and tested on Linux x86-64 and Windows x86-64.
 - **Safe SVG files.** fleam makes files smaller. It does not remove scripts.
 
 ## Compared

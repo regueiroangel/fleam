@@ -4,7 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const root = path.join(import.meta.dirname, '..');
-export const bin = process.env.BIN || path.join(root, 'build/fleam');
+export const bin =
+  process.env.BIN || path.join(root, `build/fleam${process.platform === 'win32' ? '.exe' : ''}`);
 
 /** Runs the command; `input` goes to its standard input. */
 export const run = (args, { input, cwd } = {}) => {

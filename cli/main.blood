@@ -72,7 +72,7 @@ fn run(o: Options) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.t
         return one_text(src, if o.output.len() > 0 { o.output[0].clone() } else { "-" }, c, quiet)
     }
     if o.input.len() > 0 {
-        let into_dir = o.output.len() == 1 && (o.output[0].ends_with("/") || is_dir(o.output[0]))
+        let into_dir = o.output.len() == 1 && (ends_with_sep(o.output[0]) || is_dir(o.output[0]))
         for k in 0..o.input.len() {
             let from = o.input[k].clone()
             if is_dir(from) {
@@ -112,8 +112,8 @@ fn find_config() -> Option<str> needs { std.sys.Fs } {
             let path = join(dir, name)
             if is_file(path) { return .Some(path) }
         }
-        let up = parent(dir).clone()
-        if up == dir { return .None }
+        let up = parent(dir)
+        if up == "" || up == dir { return .None }
         dir = up
     }
 }
@@ -177,21 +177,15 @@ fn is_file(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File
 }
 
-fn join(dir: str, name: str) -> str { if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" } }
+fn join(dir: str, name: str) -> str { std.path.join_in(std.path.host_flavor(), dir, name) }
 
-/// The offset after the last `/`.
-fn name_start_in(path: str) -> u64 {
+fn base(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? path.clone() }
+
+fn parent(path: str) -> str { std.path.parent_in(std.path.host_flavor(), path) ?? "" }
+
+fn ends_with_sep(path: str) -> bool {
     let b: [u8] = path
-    let i = b.len()
-    while i > 0 && b[i - 1] != '/' { i -= 1 }
-    i
-}
-
-fn base(path: str) -> str { path[name_start_in(path)..] }
-
-fn parent(path: str) -> str {
-    let i = name_start_in(path)
-    if i <= 1 { path[0..i] } else { path[0..i - 1] }
+    b.len() > 0 && (b[b.len() - 1] == '/' || b[b.len() - 1] == '\\')
 }
 
 priv fn add_folder(mut jobs: Vec<Job>, dir: str, to: str, recursive: bool, exclude: Vec<fleam.Regex>, quiet: bool) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {

@@ -12,6 +12,9 @@ node_modules/
 vendor/
 tools/bin/
 tools/lld/
+tools/xwin/
+tools/xwin-bin/
+tools/xwin-cache/
 tools/.crates*
 corpus/raw/
 corpus/svg/

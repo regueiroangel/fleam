@@ -82,6 +82,19 @@ test('--folder, --recursive and --exclude choose files', (t) => {
   assert.equal(read(cwd, 'in/a.svg'), RECT);
 });
 
+test(
+  'accepts Windows separators in names and output folders',
+  { skip: process.platform !== 'win32' },
+  (t) => {
+    const cwd = folder(t, { 'in/a.svg': RECT, 'in/sub/b.svg': RECT });
+    assert.equal(run(['-rq', '-f', 'in', '-o', 'out\\'], { cwd }).status, 0);
+    assert.equal(read(cwd, 'out/a.svg'), SMALL);
+    assert.equal(read(cwd, 'out/sub/b.svg'), SMALL);
+    assert.equal(run(['in\\a.svg', '-q', '-o', 'nested\\dir\\c.svg'], { cwd }).status, 0);
+    assert.equal(read(cwd, 'nested/dir/c.svg'), SMALL);
+  },
+);
+
 test('a folder without SVG files is an error', (t) => {
   const cwd = folder(t, { 'in/a.txt': '' });
   const { status, stderr } = run(['-f', 'in'], { cwd });

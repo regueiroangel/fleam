@@ -9,10 +9,11 @@ Attach the smallest SVG that shows it.
 
 ## Setting up
 
-You need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js 22 or later. LLD has to be on the `PATH` as `ld.lld` and `wasm-ld`: without the first, `blood test` cannot link.
+You need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js 22 or later. LLD has to be on the `PATH` as `ld.lld`, `wasm-ld` and, for the Windows cross-build, `lld-link`: without the first, `blood test` cannot link.
 
 ```sh
 tools/build.sh               # build/fleam, build/fleam.wasm and npm/
+tools/build-windows.sh       # build/fleam.exe (downloads xwin on first run)
 node --test tests/*.test.mjs # the command and the npm package
 blood test core              # unit tests of the core
 blood lint                   # must report nothing
