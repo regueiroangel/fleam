@@ -12,11 +12,11 @@ Attach the smallest SVG that shows it.
 You need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js 22 or later. LLD has to be on the `PATH` as `ld.lld` and `wasm-ld`: without the first, `blood test` cannot link.
 
 ```sh
-tools/build.sh         # build/fleam, build/fleam.wasm and npm/
-node --test tests/*.test.mjs     # the command and the npm package
-blood test core        # unit tests of the core
-blood lint             # must report nothing
-npx prettier --write . # JavaScript only
+tools/build.sh               # build/fleam, build/fleam.wasm and npm/
+node --test tests/*.test.mjs # the command and the npm package
+blood test core              # unit tests of the core
+blood lint                   # must report nothing
+npx prettier --write .       # JavaScript only
 ```
 
 `source env.sh` puts Blood on the `PATH`. If `wasm-ld` has another name on your system, set `BLOOD_WASM_LD` to its path. Set `CHROME` to a Chrome or Chromium program to run the browser test too.
