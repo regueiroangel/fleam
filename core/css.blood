@@ -19,7 +19,7 @@ pub enum Simple {
 }
 
 @derive(Copy)
-pub struct Declaration { pub name: Span, pub value: Span, pub important: bool }
+pub struct Declaration { pub name: Span, pub value: Span, pub prop_id: u32, pub important: bool }
 
 @derive(Copy)
 pub struct SheetRule {
@@ -40,6 +40,9 @@ pub struct Sheet {
     pub inline: Map<u32, (u32, u32)>
     /// Each node's parent when the rules were read: SVGO keeps matching against that tree.
     pub parents: Vec<u32>
+    /// Bitset of built-in property ids set by any rule in `rules`.
+    pub prop_mask: [u64; 7]
+    pub has_other_prop: bool
 }
 
 @derive(Copy, Eq)
@@ -138,6 +141,7 @@ pub fn read_declarations(s: [u8], from: u64, to: u64, mut out: Vec<Declaration>)
             out.push(Declaration {
                 name: Span { off: name.to_u32(), len: (name_end - name).to_u32() }
                 value: Span { off: value.to_u32(), len: (value_end - value).to_u32() }
+                prop_id: find_static_name(s[name..name_end])
                 important
             })
         }
@@ -334,6 +338,14 @@ pub fn read_sheet(mut d: Doc, mut sheet: Sheet, from: u64, to: u64, dynamic: boo
         let decl_from = sheet.decls.len().to_u32()
         read_declarations(d.buf, open + 1, close, mut sheet.decls)
         let decl_to = sheet.decls.len().to_u32()
+        for k in decl_from..decl_to {
+            let pid = sheet.decls[k.to_u64()].prop_id
+            if pid < NAME_COUNT {
+                sheet.prop_mask[(pid >> 6).to_u64()] |= 1u64 << (pid & 63).to_u64()
+            } else {
+                sheet.has_other_prop = true
+            }
+        }
         let p = start
         while p < open {
             let e = p
@@ -346,7 +358,7 @@ pub fn read_sheet(mut d: Doc, mut sheet: Sheet, from: u64, to: u64, dynamic: boo
     }
 }
 
-pub fn Sheet.new() -> Sheet { Sheet { rules: [], parts: [], decls: [], inline: Map.new(), parents: [] } }
+pub fn Sheet.new() -> Sheet { Sheet { rules: [], parts: [], decls: [], inline: Map.new(), parents: [], prop_mask: [0, 0, 0, 0, 0, 0, 0], has_other_prop: false } }
 
 /// Reads every `<style>` element, sorting its rules by specificity.
 pub fn collect_sheet(mut d: Doc) -> Sheet {
@@ -523,33 +535,45 @@ pub fn own_style(d: Doc, mut sheet: Sheet, i: u32, prop: u32) -> Style {
         }
     }
     let style = d.find_attr(i, N_STYLE)
-    if style == NIL && sheet.rules.len() == 0 { return have }
+    let rule_has = sheet.rules.len() > 0 && (if prop < NAME_COUNT { ((sheet.prop_mask[(prop >> 6).to_u64()] >> (prop & 63).to_u64()) & 1) != 0 } else { sheet.has_other_prop })
+    if style == NIL && !rule_has { return have }
     let (inline_from, inline_to) = if style == NIL { (0u32, 0u32) } else { inline_declarations(d, mut sheet, d.attrs[style.to_u64()].value) }
+    let known = prop < NAME_COUNT
     let name = d.names.text_of(prop)
-    for r in sheet.rules {
-        let tested = false
-        for k in r.decl_from..r.decl_to {
-            let dec = sheet.decls[k.to_u64()]
-            if dec.name.len.to_u64() != name.len() || !std.bytes.eq(d.text(dec.name), name) { continue }
-            if !tested {
-                if !matches(d, sheet.parents, i, sheet.parts, r.from.to_u64(), r.to.to_u64()) { break }
-                tested = true
-            }
-            if have.kind == .Dynamic { continue }
-            if r.dynamic {
-                have = Style { kind: .Dynamic, value: Span { off: 0, len: 0 }, inherited: false }
-                continue
-            }
-            if have.kind == .Missing || dec.important || weak {
-                have = Style { kind: .Static, value: dec.value, inherited: false }
-                weak = !dec.important
+    if rule_has {
+        for r in sheet.rules {
+            let tested = false
+            for k in r.decl_from..r.decl_to {
+                let dec = sheet.decls[k.to_u64()]
+                if known {
+                    if dec.prop_id != prop { continue }
+                } else if dec.name.len.to_u64() != name.len() || !std.bytes.eq(d.text(dec.name), name) {
+                    continue
+                }
+                if !tested {
+                    if !matches(d, sheet.parents, i, sheet.parts, r.from.to_u64(), r.to.to_u64()) { break }
+                    tested = true
+                }
+                if have.kind == .Dynamic { continue }
+                if r.dynamic {
+                    have = Style { kind: .Dynamic, value: Span { off: 0, len: 0 }, inherited: false }
+                    continue
+                }
+                if have.kind == .Missing || dec.important || weak {
+                    have = Style { kind: .Static, value: dec.value, inherited: false }
+                    weak = !dec.important
+                }
             }
         }
     }
     for k in inline_from..inline_to {
         if have.kind == .Dynamic { break }
         let dec = sheet.decls[k.to_u64()]
-        if dec.name.len.to_u64() != name.len() || !std.bytes.eq(d.text(dec.name), name) { continue }
+        if known {
+            if dec.prop_id != prop { continue }
+        } else if dec.name.len.to_u64() != name.len() || !std.bytes.eq(d.text(dec.name), name) {
+            continue
+        }
         if have.kind == .Missing || dec.important || weak {
             have = Style { kind: .Static, value: dec.value, inherited: false }
             weak = !dec.important

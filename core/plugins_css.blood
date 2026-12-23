@@ -10,6 +10,50 @@ pub struct CssTools {
 
 pub fn CssTools.new() -> CssTools { CssTools { c: Css.new(true), o: CssOut.new(true), mini: CssMinifier.new() } }
 
+/// Open-addressed cache mapping a `style` attribute text span in `d.buf` to its rewritten span.
+/// `state`: 0 = empty, 1 = keep unchanged, 2 = replace with `out`, 3 = remove attribute.
+@derive(Copy)
+struct StyleEntry { hash: u32, key: Span, out: Span, state: u8 }
+
+const EMPTY_STYLE_ENTRY: StyleEntry = StyleEntry { hash: 0, key: Span { off: 0, len: 0 }, out: Span { off: 0, len: 0 }, state: 0 }
+
+struct StyleCache { entries: Vec<StyleEntry>, count: u64 }
+
+priv fn StyleCache.new() -> StyleCache { StyleCache { entries: [], count: 0 } }
+
+priv fn StyleCache.find(c: StyleCache, d: Doc, key: Span, h: u32) -> Option<(u8, Span)> {
+    if c.entries.len() == 0 { return .None }
+    let mask = c.entries.len() - 1
+    let p = h.to_u64() & mask
+    let text = d.text(key)
+    loop {
+        let e = c.entries[p]
+        if e.state == 0 { return .None }
+        if e.hash == h && e.key.len == key.len && (e.key.off == key.off || std.bytes.eq(d.text(e.key), text)) { return .Some((e.state, e.out)) }
+        p = (p + 1) & mask
+    }
+}
+
+priv fn StyleCache.insert(mut c: StyleCache, h: u32, key: Span, state: u8, out: Span) {
+    if (c.count + 1) * 2 > c.entries.len() {
+        let size: u64 = if c.entries.len() == 0 { 32 } else { c.entries.len() * 2 }
+        let old = move c.entries
+        c.entries = Vec.filled(size, EMPTY_STYLE_ENTRY)
+        let mask = size - 1
+        for e in old {
+            if e.state == 0 { continue }
+            let p = e.hash.to_u64() & mask
+            while c.entries[p].state != 0 { p = (p + 1) & mask }
+            c.entries[p] = e
+        }
+    }
+    let mask = c.entries.len() - 1
+    let p = h.to_u64() & mask
+    while c.entries[p].state != 0 { p = (p + 1) & mask }
+    c.entries[p] = StyleEntry { hash: h, key, out, state }
+    c.count += 1
+}
+
 // ---- cleanupEnableBackground -------------------------------------------------------------------
 
 /// The value `new 0 0 w h` can be written shorter when w and h are the element's own size: `None`
@@ -42,16 +86,55 @@ pub fn cleanup_enable_background(mut d: Doc, mut t: CssTools) {
         i = next_in_tree(d, i, 0)
     }
     t.c.values = true
+    let cache = StyleCache.new()
     i = next_in_tree(d, 0, 0)
     while i != NIL {
-        if d.node(i).kind == .Element && d.node(i).attr != NIL { clean_background(mut d, mut t, i, filtered) }
+        if d.node(i).kind == .Element && d.node(i).attr != NIL { clean_background(mut d, mut t, i, filtered, mut cache) }
         i = next_in_tree(d, i, 0)
     }
 }
 
-priv fn clean_background(mut d: Doc, mut t: CssTools, i: u32, filtered: bool) {
+priv fn clean_background(mut d: Doc, mut t: CssTools, i: u32, filtered: bool, mut cache: StyleCache) {
     let name = d.node(i).name
     let style = d.attr(i, N_STYLE)
+    let sized = (name == N_SVG || name == N_MASK || name == N_PATTERN) && has_attr(d, i, N_WIDTH) && has_attr(d, i, N_HEIGHT)
+    let cacheable = !filtered || !sized
+    if cacheable {
+        if !filtered { d.remove_attr(i, N_ENABLE_BACKGROUND) }
+        let .Some(s) = style else { return }
+        let h = hash_bytes(d.text(s))
+        if cache.find(d, s, h) is .Some((state, out)) {
+            if state == 3 { d.remove_attr(i, N_STYLE) } else if state == 2 { d.set_attr(i, N_STYLE, out) }
+            return
+        }
+        t.c.reset()
+        let list = t.c.parse_style(d.text(s))
+        let found = NIL
+        let k = t.c.node(list).first
+        while k != NIL {
+            let next = t.c.node(k).next
+            if t.c.node(k).kind == .Declaration && std.bytes.eq(t.c.name(k), b"enable-background") {
+                if found != NIL { t.c.remove(found) }
+                found = k
+            }
+            k = next
+        }
+        if !filtered && found != NIL { t.c.remove(found) }
+        if t.c.node(list).first == NIL {
+            d.remove_attr(i, N_STYLE)
+            cache.insert(h, s, 3, Span { off: 0, len: 0 })
+            return
+        }
+        write_css(t.c, mut t.o, list)
+        if !std.bytes.eq(t.o.text, d.text(s)) {
+            let v = d.add_text(t.o.text)
+            d.set_attr(i, N_STYLE, v)
+            cache.insert(h, s, 2, v)
+        } else {
+            cache.insert(h, s, 1, s)
+        }
+        return
+    }
     let list = NIL
     let found = NIL
     if style is .Some(s) {
@@ -67,11 +150,7 @@ priv fn clean_background(mut d: Doc, mut t: CssTools, i: u32, filtered: bool) {
             k = next
         }
     }
-    let sized = (name == N_SVG || name == N_MASK || name == N_PATTERN) && has_attr(d, i, N_WIDTH) && has_attr(d, i, N_HEIGHT)
-    if !filtered {
-        d.remove_attr(i, N_ENABLE_BACKGROUND)
-        if found != NIL { t.c.remove(found) }
-    } else if sized {
+    if sized {
         let w = d.attr(i, N_WIDTH) ?? Span { off: 0, len: 0 }
         let h = d.attr(i, N_HEIGHT) ?? Span { off: 0, len: 0 }
         if d.attr(i, N_ENABLE_BACKGROUND) is .Some(v) {
@@ -669,11 +748,31 @@ pub fn minify_styles(mut d: Doc, o: MinifyStyles, mut t: CssTools) {
         if !scripted || o.force { usage = read_usage(mut d, o) }
         for s in sheets { minify_style_element(mut d, o, mut t, s, usage) }
     }
-    for el in styled {
-        let .Some(v) = d.attr(el, N_STYLE) else { continue }
-        if !minify_style(mut t.mini, d.text(v), o.css, d) || std.bytes.eq(t.mini.o.text, d.text(v)) { continue }
-        let s = d.add_text(t.mini.o.text)
-        d.set_attr(el, N_STYLE, s)
+    if styled.len() == 1 {
+        let el = styled[0]
+        if d.attr(el, N_STYLE) is .Some(v) {
+            if minify_style(mut t.mini, d.text(v), o.css, d) && !std.bytes.eq(t.mini.o.text, d.text(v)) {
+                let s = d.add_text(t.mini.o.text)
+                d.set_attr(el, N_STYLE, s)
+            }
+        }
+    } else if styled.len() > 1 {
+        let cache = StyleCache.new()
+        for el in styled {
+            let .Some(v) = d.attr(el, N_STYLE) else { continue }
+            let h = hash_bytes(d.text(v))
+            if cache.find(d, v, h) is .Some((state, out)) {
+                if state == 2 { d.set_attr(el, N_STYLE, out) }
+                continue
+            }
+            if !minify_style(mut t.mini, d.text(v), o.css, d) || std.bytes.eq(t.mini.o.text, d.text(v)) {
+                cache.insert(h, v, 1, v)
+                continue
+            }
+            let s = d.add_text(t.mini.o.text)
+            d.set_attr(el, N_STYLE, s)
+            cache.insert(h, v, 2, s)
+        }
     }
 }
 

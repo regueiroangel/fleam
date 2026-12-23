@@ -11,26 +11,50 @@ pub struct MergePaths {
     pub no_space_after_flags: bool = false
 }
 
-/// The points of one subpath, with the indexes of its extremes.
-struct SubPath { list: Vec<[f64; 2]>, min_x: u64, min_y: u64, max_x: u64, max_y: u64 }
+/// The points of one subpath, with the indexes of its extremes and its inline bounding box.
+struct SubPath { list: Vec<[f64; 2]>, min_x: u64, min_y: u64, max_x: u64, max_y: u64, box: [f64; 4] }
 
 struct Outline {
     subs: Vec<SubPath>
     /// Hulls worked out so far, one place for each subpath.
     hulls: Vec<Option<SubPath>>
+    /// Box around every subpath and the origin, as SVGO computes it.
+    box: [f64; 4]
 }
 
-priv fn SubPath.new() -> SubPath { SubPath { list: [], min_x: 0, min_y: 0, max_x: 0, max_y: 0 } }
+priv fn SubPath.new() -> SubPath { SubPath { list: [], min_x: 0, min_y: 0, max_x: 0, max_y: 0, box: [0.0, 0.0, 0.0, 0.0] } }
 
 priv fn SubPath.add(mut s: SubPath, p: [f64; 2]) {
     let n = s.list.len()
-    if n > 0 {
-        if p[1] > s.list[s.max_y][1] { s.max_y = n }
-        if p[0] > s.list[s.max_x][0] { s.max_x = n }
-        if p[1] < s.list[s.min_y][1] { s.min_y = n }
-        if p[0] < s.list[s.min_x][0] { s.min_x = n }
+    if n == 0 {
+        s.box = [p[0], p[1], p[0], p[1]]
+    } else {
+        if p[1] > s.box[3] {
+            s.max_y = n
+            s.box[3] = p[1]
+        }
+        if p[0] > s.box[2] {
+            s.max_x = n
+            s.box[2] = p[0]
+        }
+        if p[1] < s.box[1] {
+            s.min_y = n
+            s.box[1] = p[1]
+        }
+        if p[0] < s.box[0] {
+            s.min_x = n
+            s.box[0] = p[0]
+        }
     }
     s.list.push(p)
+}
+
+@inline
+priv fn grow_box(mut b: [f64; 4], sb: [f64; 4]) {
+    if sb[0] < b[0] { b[0] = sb[0] }
+    if sb[1] < b[1] { b[1] = sb[1] }
+    if sb[2] > b[2] { b[2] = sb[2] }
+    if sb[3] > b[3] { b[3] = sb[3] }
 }
 
 @inline
@@ -265,7 +289,9 @@ priv fn convex_hull(s: SubPath) -> SubPath {
     let right = lower.len()
     for p in upper { lower.push(p) }
     let len = lower.len()
-    SubPath { list: lower, min_x: 0, max_x: right, min_y: bottom, max_y: if len == 0 { 0 } else { (right + top) % len } }
+    let max_y = if len == 0 { 0 } else { (right + top) % len }
+    let box: [f64; 4] = if len == 0 { [0.0, 0.0, 0.0, 0.0] } else { [lower[0][0], lower[bottom][1], lower[right][0], lower[max_y][1]] }
+    SubPath { list: lower, min_x: 0, max_x: right, min_y: bottom, max_y, box }
 }
 
 @inline
@@ -355,48 +381,49 @@ priv fn hulls_overlap(a: SubPath, b: SubPath) -> bool {
     true
 }
 
-/// The box around every subpath and the origin, as SVGO computes it: min x, min y, max x, max y.
-priv fn bounds(o: Outline) -> [f64; 4] {
+/// Recomputes `o.box` from its subpaths and the origin.
+priv fn refresh_box(mut o: Outline) {
     let b: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    for s in o.subs {
-        if s.list.len() == 0 { continue }
-        let x0 = s.list[s.min_x][0]
-        let y0 = s.list[s.min_y][1]
-        let x1 = s.list[s.max_x][0]
-        let y1 = s.list[s.max_y][1]
-        if x0 < b[0] { b[0] = x0 }
-        if y0 < b[1] { b[1] = y0 }
-        if x1 > b[2] { b[2] = x1 }
-        if y1 > b[3] { b[3] = y1 }
-    }
-    b
+    for s in o.subs { if s.list.len() > 0 { grow_box(mut b, s.box) } }
+    o.box = b
 }
 
 @inline
-priv fn boxes_apart(a: SubPath, b: SubPath) -> bool {
-    a.list[a.max_x][0] <= b.list[b.min_x][0] || b.list[b.max_x][0] <= a.list[a.min_x][0] || a.list[a.max_y][1] <= b.list[b.min_y][1] || b.list[b.max_y][1] <= a.list[a.min_y][1]
-}
+priv fn boxes_apart(a: [f64; 4], b: [f64; 4]) -> bool { a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1] }
+
+@inline
+priv fn boxes_strictly_apart(a: [f64; 4], b: [f64; 4]) -> bool { a[2] < b[0] || b[2] < a[0] || a[3] < b[1] || b[3] < a[1] }
 
 priv fn paths_overlap(mut a: Outline, mut b: Outline) -> bool {
-    let p = bounds(a)
-    let q = bounds(b)
-    if p[2] <= q[0] || q[2] <= p[0] || p[3] <= q[1] || q[3] <= p[1] { return false }
+    if boxes_apart(a.box, b.box) { return false }
+    let qb = b.box
     let apart = true
-    for s in a.subs {
-        for t in b.subs { if !boxes_apart(s, t) {
-            apart = false
-            break
-        } }
+    for i in 0..a.subs.len() {
+        let sb = a.subs[i].box
+        if boxes_apart(sb, qb) { continue }
+        for j in 0..b.subs.len() {
+            if !boxes_apart(sb, b.subs[j].box) {
+                apart = false
+                break
+            }
+        }
         if !apart { break }
     }
     if apart { return false }
-    for i in 0..a.subs.len() { if a.hulls[i] is .None { a.hulls[i] = .Some(convex_hull(a.subs[i])) } }
-    for i in 0..b.subs.len() { if b.hulls[i] is .None { b.hulls[i] = .Some(convex_hull(b.subs[i])) } }
-    for h in a.hulls {
-        let .Some(x) = h else { continue }
-        for g in b.hulls {
-            let .Some(y) = g else { continue }
-            if hulls_overlap(x, y) { return true }
+    for i in 0..a.subs.len() {
+        if a.subs[i].list.len() < 3 { continue }
+        let sb = a.subs[i].box
+        if boxes_strictly_apart(sb, qb) { continue }
+        for j in 0..b.subs.len() {
+            if b.subs[j].list.len() < 3 { continue }
+            if boxes_strictly_apart(sb, b.subs[j].box) { continue }
+            if a.hulls[i] is .None { a.hulls[i] = .Some(convex_hull(a.subs[i])) }
+            if b.hulls[j] is .None { b.hulls[j] = .Some(convex_hull(b.subs[j])) }
+            if a.hulls[i] is .Some(x) {
+                if b.hulls[j] is .Some(y) {
+                    if hulls_overlap(x, y) { return true }
+                }
+            }
         }
     }
     false
@@ -443,7 +470,7 @@ struct Merging {
 
 pub fn merge_paths(mut d: Doc, o: MergePaths, mut cache: PathCache) {
     let sheet = collect_sheet(mut d)
-    let w = Merging { items: [], order: [], outline: Outline { subs: [], hulls: [] }, loaded: false }
+    let w = Merging { items: [], order: [], outline: Outline { subs: [], hulls: [], box: [0.0, 0.0, 0.0, 0.0] }, loaded: false }
     let current: Vec<PathItem> = []
     let i = next_in_tree(d, 0, 0)
     while i != NIL {
@@ -488,22 +515,33 @@ priv fn merge_children(mut d: Doc, mut sheet: Sheet, o: MergePaths, mut cache: P
             cache.load(d, prev, d.attr(prev, N_D) ?? Span { off: 0, len: 0 }, mut w.items)
             w.outline.subs.clear()
             w.outline.hulls.clear()
-            if !o.force { add_outline(w.items, mut w.outline) }
+            if !o.force {
+                add_outline(w.items, mut w.outline)
+                refresh_box(mut w.outline)
+            }
             w.loaded = true
         }
-        let next_outline = Outline { subs: [], hulls: [] }
-        if !o.force { add_outline(current, mut next_outline) }
+        let next_outline = Outline { subs: [], hulls: [], box: [0.0, 0.0, 0.0, 0.0] }
+        if !o.force {
+            add_outline(current, mut next_outline)
+            refresh_box(mut next_outline)
+        }
         if o.force || !paths_overlap(mut w.outline, mut next_outline) {
+            let trimmed = false
             if w.items.len() > 0 && current.len() > 0 && lower_cmd(w.items[w.items.len() - 1].cmd) == 'm' && current[0].cmd == 'M' {
                 w.items.truncate(w.items.len() - 1)
                 if !o.force {
                     w.outline.subs.truncate(w.outline.subs.len() - 1)
                     w.outline.hulls.truncate(w.outline.hulls.len() - 1)
+                    trimmed = true
                 }
             }
             for it in current { w.items.push(it) }
             for x in move next_outline.subs { w.outline.subs.push(move x) }
             for x in move next_outline.hulls { w.outline.hulls.push(move x) }
+            if !o.force {
+                if trimmed { refresh_box(mut w.outline) } else { grow_box(mut w.outline.box, next_outline.box) }
+            }
             joined = true
             d.detach(c)
             c = next

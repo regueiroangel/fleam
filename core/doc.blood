@@ -44,11 +44,14 @@ pub struct Names {
 }
 
 @inline @overflow(wrap)
-priv fn hash_name(s: [u8]) -> u32 {
+pub fn hash_bytes(s: [u8]) -> u32 {
     let h: u32 = 0x811c_9dc5
     for c in s { h = (h ^ c.to_u32()) * 0x0100_0193 }
     h ^ (h >> 15)
 }
+
+/// The generated id of `s`, or `NIL`.
+pub fn find_static_name(s: [u8]) -> u32 { find_static(s, hash_bytes(s)) }
 
 /// The generated id of `s`, or `NIL`.
 priv fn find_static(s: [u8], h: u32) -> u32 {
@@ -80,7 +83,7 @@ pub fn Names.reset(mut n: Names) {
 
 /// The id of `s`, or `NIL` when no name in the document spells it.
 pub fn Names.find(n: Names, s: [u8]) -> u32 {
-    let h = hash_name(s)
+    let h = hash_bytes(s)
     let id = find_static(s, h)
     if id != NIL || n.table.len() == 0 { return id }
     let mask = n.table.len() - 1
@@ -103,13 +106,13 @@ pub fn Names.intern(mut n: Names, s: [u8]) -> u32 {
         n.table = Vec.filled(size, 0u32)
         for i in 0..n.spans.len() {
             let sp = n.spans[i]
-            let p = hash_name(n.text.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())).to_u64() & (size - 1)
+            let p = hash_bytes(n.text.view_range(sp.off.to_u64(), (sp.off + sp.len).to_u64())).to_u64() & (size - 1)
             while n.table[p] != 0 { p = (p + 1) & (size - 1) }
             n.table[p] = i.to_u32() + 1
         }
     }
     let mask = n.table.len() - 1
-    let p = hash_name(s).to_u64() & mask
+    let p = hash_bytes(s).to_u64() & mask
     while n.table[p] != 0 { p = (p + 1) & mask }
     n.spans.push(Span { off: n.text.len().to_u32(), len: s.len().to_u32() })
     n.text.push_bytes(s)

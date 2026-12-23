@@ -93,6 +93,7 @@ pub struct CleanupAttrs {
 }
 
 pub fn cleanup_attrs(mut d: Doc, o: CleanupAttrs, mut out: std.bytes.Bytes) {
+    let tmp = std.bytes.Bytes.new()
     for i in 1u32..d.nodes.len().to_u32() {
         if d.node(i).kind != .Element { continue }
         let a = d.node(i).attr
@@ -101,73 +102,114 @@ pub fn cleanup_attrs(mut d: Doc, o: CleanupAttrs, mut out: std.bytes.Bytes) {
             a = d.attrs[k].next
             if !needs_cleanup(d.text(d.attrs[k].value)) { continue }
             out.clear()
-            tidy_text(d.text(d.attrs[k].value), o, mut out)
+            tidy_text(d.text(d.attrs[k].value), o, mut tmp, mut out)
             if !std.bytes.eq(out, d.text(d.attrs[k].value)) { d.attrs[k].value = d.add_text(out) }
         }
     }
 }
 
 priv fn needs_cleanup(s: [u8]) -> bool {
-    if s.len() == 0 { return false }
-    if js_space_at(s, 0) > 0 || s[s.len() - 1] <= 32 || s[s.len() - 1] >= 0x80 { return true }
+    let n = s.len()
+    if n == 0 { return false }
+    if s[0] <= 32 || s[0] >= 0x80 || s[n - 1] <= 32 || s[n - 1] >= 0x80 {
+        if js_space_at(s, 0) > 0 || s[n - 1] <= 32 || s[n - 1] >= 0x80 { return true }
+    }
     let prev = false
-    for c in s {
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c > 32 && c < 0xc2 {
+            prev = false
+            i += 1
+            continue
+        }
+        if c == 32 {
+            if prev { return true }
+            prev = true
+            i += 1
+            continue
+        }
         if c < 32 || c == 0xc2 || (c >= 0xe1 && c <= 0xef) { return true }
-        if c == 32 && prev { return true }
-        prev = c == 32
+        prev = false
+        i += 1
     }
     false
 }
 
-priv fn tidy_text(s: [u8], o: CleanupAttrs, mut out: std.bytes.Bytes) {
-    let a = std.bytes.Bytes.new()
+priv fn tidy_text(s: [u8], o: CleanupAttrs, mut a: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let t = s
     if o.newlines {
-        // A line break between two visible characters becomes a space, any other one goes away.
-        // A character can stand next to only one replaced break.
-        let i: u64 = 0
-        let used_to: u64 = 0
-        while i < s.len() {
-            let brk: u64 = if s[i] == '\n' { 1 } else if s[i] == '\r' && i + 1 < s.len() && s[i + 1] == '\n' { 2 } else { 0 }
-            if brk == 0 {
-                a.push_byte(s[i])
-                i += 1
-                continue
+        let n = s.len()
+        let first_nl: u64 = 0
+        while first_nl < n && s[first_nl] != '\n' && s[first_nl] != '\r' { first_nl += 1 }
+        if first_nl < n {
+            a.clear()
+            // A line break between two visible characters becomes a space, any other one goes away.
+            // A character can stand next to only one replaced break.
+            let i = first_nl
+            let from: u64 = 0
+            let used_to: u64 = 0
+            while i < n {
+                let c = s[i]
+                if c != '\n' && c != '\r' {
+                    i += 1
+                    continue
+                }
+                let brk: u64 = if c == '\n' { 1 } else if i + 1 < n && s[i + 1] == '\n' { 2 } else { 0 }
+                if brk == 0 {
+                    i += 1
+                    continue
+                }
+                if i > from { a.push_bytes(s[from..i]) }
+                let e = i + brk
+                if i > used_to && !space_ends_at(s, i) && e < n && js_space_at(s, e) == 0 {
+                    a.push_byte(' ')
+                    used_to = e + 1
+                }
+                i = e
+                from = e
             }
-            let e = i + brk
-            if i > used_to && !space_ends_at(s, i) && e < s.len() && js_space_at(s, e) == 0 {
-                a.push_byte(' ')
-                used_to = e + 1
-            }
-            i = e
+            if from < n { a.push_bytes(s[from..n]) }
+            t = a
         }
-    } else {
-        a.push_bytes(s)
     }
-    let t: [u8] = a
     if o.trim { t = js_trim(t) }
     if !o.spaces {
         out.push_bytes(t)
         return
     }
+    let n = t.len()
     let i: u64 = 0
-    while i < t.len() {
+    let from: u64 = 0
+    while i < n {
+        let c = t[i]
+        if c > 32 && c < 0x80 {
+            i += 1
+            continue
+        }
         let k = js_space_at(t, i)
         if k == 0 {
-            out.push_byte(t[i])
             i += 1
             continue
         }
         let e = i + k
         let many = false
-        while e < t.len() {
+        while e < n {
+            let c2 = t[e]
+            if c2 > 32 && c2 < 0x80 { break }
             let m = js_space_at(t, e)
             if m == 0 { break }
             many = true
             e += m
         }
-        if many { out.push_byte(' ') } else { out.push_bytes(t[i..e]) }
+        if many {
+            if i > from { out.push_bytes(t[from..i]) }
+            out.push_byte(' ')
+            from = e
+        }
         i = e
     }
+    if from < n { out.push_bytes(t[from..n]) }
 }
 
 /// Is the character that ends just before `i` white space?
