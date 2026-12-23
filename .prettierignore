@@ -1,0 +1,11 @@
+build
+corpus/raw
+corpus/svg
+corpus/large
+tests/fixtures
+vendor
+npm/index.cjs
+bench/results.json
+.blood
+*.md
+dist
