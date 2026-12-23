@@ -28,7 +28,27 @@ fleam makes SVG files smaller. It is a port of SVGO's default preset to [Blood](
 
 ## Install
 
-fleam is not on npm or in any package manager yet. To build it you need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js:
+**Windows** (x86-64): download [fleam-windows-x86_64-setup.exe](https://github.com/regueiroangel/fleam/releases/latest/download/fleam-windows-x86_64-setup.exe) and open it, or paste this into PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/regueiroangel/fleam/main/install.ps1 | iex
+```
+
+**Linux** (x86-64 with AVX2) and **macOS** (Apple silicon): paste this into a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/regueiroangel/fleam/main/install.sh | sh
+```
+
+Then run `fleam --help`. The files themselves are on the [Releases](https://github.com/regueiroangel/fleam/releases/latest) page, with `SHA256SUMS.txt`. The programs are not signed, so Windows SmartScreen may ask you to confirm the first run of the installer.
+
+To uninstall: **Settings → Apps → Installed apps** on Windows, `rm ~/.local/bin/fleam` elsewhere.
+
+fleam is not on npm or in any package manager yet. The npm package is in `npm/`: add it to a project with `npm install /path/to/fleam/npm`.
+
+### Build from source
+
+You need Linux or macOS, [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js:
 
 ```sh
 git clone https://github.com/regueiroangel/fleam
@@ -36,11 +56,7 @@ cd fleam
 tools/build.sh
 ```
 
-The command is then in `build/fleam`. The npm package is in `npm/`: add it to a project with `npm install /path/to/fleam/npm`.
-
-To cross-compile a single `build/fleam.exe` for Windows x86-64 from Linux, run `tools/build-windows.sh`. It downloads the Windows CRT and SDK through [xwin](https://github.com/Jake-Shadle/xwin), which accepts Microsoft's license, and links the C runtime statically so the executable does not need Visual C++ Redistributable. The Windows build uses generic x86-64 code, so it also runs on CPUs without AVX2.
-
-On Windows, download and run `fleam-0.1.0-windows-x86_64-setup.exe` from the releases page. It installs `fleam` for the current user, adds it to the `PATH`, creates a Start Menu shortcut, and appears in **Settings → Apps → Installed apps** with an uninstaller. To build the installer yourself with [Inno Setup](https://jrsoftware.org/isinfo.php) 6 after building `build/fleam.exe`, run:
+The command is then in `build/fleam`. To cross-compile `build/fleam.exe` for Windows x86-64 from Linux, run `tools/build-windows.sh`. It downloads the Windows CRT and SDK through [xwin](https://github.com/Jake-Shadle/xwin), which accepts Microsoft's license, and links the C runtime statically. The Windows build uses generic x86-64 code, so it also runs on CPUs without AVX2. The Windows installer is built from `tools/windows/fleam.iss` with [Inno Setup](https://jrsoftware.org/isinfo.php) 6:
 
 ```powershell
 iscc /DMyAppVersion=0.1.0 tools\windows\fleam.iss

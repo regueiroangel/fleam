@@ -44,6 +44,27 @@ jobs:
             build/fleam
             build/fleam.wasm
 
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+      - run: mkdir -p build && blood build fleam.cli.main --release --opt 3 --lto full -o build/fleam
+      - run: node --test tests/cli.test.mjs tests/config.test.mjs
+      - name: Package
+        run: |
+          mkdir fleam-macos-arm64
+          cp build/fleam README.md LICENSE THIRD-PARTY-NOTICES.md fleam-macos-arm64/
+          tar -czf fleam-macos-arm64.tar.gz fleam-macos-arm64
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fleam-macos-arm64
+          path: fleam-macos-arm64.tar.gz
+
   windows-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -94,7 +115,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = node -p "require('./npm/package.json').version"
-          $installer = Get-ChildItem dist\fleam-*-windows-x86_64-setup.exe | Select-Object -First 1
+          $installer = Get-ChildItem dist\fleam-windows-x86_64-setup.exe | Select-Object -First 1
           Start-Process -FilePath $installer.FullName -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
           $appDir = Join-Path $env:LOCALAPPDATA "Programs\fleam"
           if (-not (Test-Path "$appDir\fleam.exe")) { throw "fleam.exe was not installed" }
@@ -120,4 +141,4 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: fleam-windows-x86_64-setup
-          path: dist/fleam-*-windows-x86_64-setup.exe
+          path: dist/fleam-windows-x86_64-setup.exe
