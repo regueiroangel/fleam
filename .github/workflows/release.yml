@@ -10,7 +10,29 @@ permissions:
   contents: write
 
 jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+      - run: mkdir -p build && blood build fleam.cli.main --release --opt 3 --lto full -o build/fleam
+      - run: node --test tests/cli.test.mjs tests/config.test.mjs
+      - name: Package
+        run: |
+          mkdir fleam-macos-arm64
+          cp build/fleam README.md LICENSE THIRD-PARTY-NOTICES.md fleam-macos-arm64/
+          tar -czf fleam-macos-arm64.tar.gz fleam-macos-arm64
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fleam-macos-arm64
+          path: fleam-macos-arm64.tar.gz
+
   release:
+    needs: macos
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -29,6 +51,11 @@ jobs:
       - run: tools/build-windows.sh
       - run: node --test tests/*.test.mjs
       - run: tools/package.sh "${GITHUB_REF_NAME#v}"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fleam-macos-arm64
+          path: dist
+      - run: cd dist && sha256sum fleam-macos-arm64.tar.gz >> SHA256SUMS.txt
       - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." dist/*
         env:
           GH_TOKEN: ${{ github.token }}
@@ -56,14 +83,14 @@ jobs:
           $assets = "$env:RUNNER_TEMP\assets"
           New-Item -ItemType Directory -Force $assets | Out-Null
           gh release download $tag --repo "${{ github.repository }}" --dir $assets
-          $zip = Get-ChildItem "$assets\fleam-*-windows-x86_64.zip" | Select-Object -First 1
+          $zip = Get-ChildItem "$assets\fleam-windows-x86_64.zip" | Select-Object -First 1
           $unpacked = "$env:RUNNER_TEMP\unpacked"
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $unpacked -Force
           New-Item -ItemType Directory -Force build | Out-Null
           $exe = Get-ChildItem $unpacked -Recurse -Filter fleam.exe | Select-Object -First 1
           Copy-Item -LiteralPath $exe.FullName -Destination build\fleam.exe
           & "$env:RUNNER_TEMP\InnoSetup\ISCC.exe" "/DMyAppVersion=$version" "tools\windows\fleam.iss"
-          $installer = Get-ChildItem dist\fleam-*-windows-x86_64-setup.exe | Select-Object -First 1
+          $installer = Get-ChildItem dist\fleam-windows-x86_64-setup.exe | Select-Object -First 1
           Copy-Item -LiteralPath $installer.FullName -Destination $assets
           $lines = Get-ChildItem $assets -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

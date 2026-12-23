@@ -13,14 +13,14 @@ for found in "$(build/fleam --version)" "$(node -p "require('./npm/package.json'
   fi
 done
 
-name="fleam-$version-linux-x86_64"
+name=fleam-linux-x86_64
 rm -rf dist
 mkdir -p "dist/$name"
 cp build/fleam README.md LICENSE THIRD-PARTY-NOTICES.md "dist/$name/"
 tar -C dist -czf "dist/$name.tar.gz" "$name"
 rm -r "dist/$name"
 if [ -f build/fleam.exe ]; then
-  windows="fleam-$version-windows-x86_64"
+  windows=fleam-windows-x86_64
   mkdir -p "dist/$windows"
   cp build/fleam.exe README.md LICENSE THIRD-PARTY-NOTICES.md "dist/$windows/"
   (cd dist && zip -qr "$windows.zip" "$windows")

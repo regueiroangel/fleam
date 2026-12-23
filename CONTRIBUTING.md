@@ -51,4 +51,4 @@ To move to a newer SVGO, change the commit in `bench/setup.sh`, run it, regenera
 1. Set the version in `core/package.blood`, `cli/package.blood`, `wasm/package.blood`, `cli/main.blood`, `npm/package.json` and `npm/glue.js`.
 2. Move the notes in `CHANGELOG.md` under the new version.
 3. Push a tag such as `v0.1.0`. The release workflow builds it and leaves a draft release.
-4. Review the draft and publish it. Publish the `.tgz` in it with `npm publish fleam-0.1.0.tgz`.
+4. Review the draft and publish it. The `Install` workflow then tries `install.sh` and `install.ps1` against it. Publish the `.tgz` in it with `npm publish fleam-0.1.0.tgz`.
