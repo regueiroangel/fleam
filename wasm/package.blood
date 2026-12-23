@@ -1,0 +1,10 @@
+/// WebAssembly build of `fleam`: one export, no host imports.
+Package {
+    name: "fleam-wasm"
+    version: "0.1.0"
+    entry: "fleam.wasm.root"
+    deps: [Dep { name: "fleam", source: .Path { path: "../core" } }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["fleam_*"] }
+}

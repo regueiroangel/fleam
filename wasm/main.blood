@@ -1,0 +1,45 @@
+/// The WebAssembly boundary.
+namespace fleam.wasm
+
+/// Marks an answer whose text is an error: a configuration message, or `line column reason` for bad SVG.
+const CONFIG_ERROR: u64 = 1 << 61
+const PARSE_ERROR: u64 = 1 << 62
+
+/// Optimizes `src` with the configuration `config`, a JavaScript object literal, into `out`. The
+/// answer is the output length, which may exceed `out` (nothing useful is written then), plus an
+/// error mark.
+@export("fleam_optimize")
+pub fn optimize_export(src: [u8], config: [u8], mut out: [u8]) -> u64 {
+    let w = fleam.Worker.new()
+    let flag: u64 = 0
+    try {
+        let c = if config.len() == 0 { fleam.Config.standard() } else { fleam.read_config(fleam.read_js_value(config)?)? }
+        fleam.optimize(mut w, src, c)?
+    } catch {
+        fleam.ParseError { reason, at } => {
+            let (line, column) = fleam.line_column(src, at)
+            w.out.clear()
+            w.out.push_str("$line $column $reason")
+            flag = PARSE_ERROR
+        }
+        fleam.ConfigError { message, .. } => {
+            w.out.clear()
+            w.out.push_str(message)
+            flag = CONFIG_ERROR
+        }
+    }
+    let n = w.out.len()
+    if n <= out.len() { let _ = std.slice.copy_bytes(mut out, w.out) }
+    n | flag
+}
+
+/// Keeps the export alive: a library root closes only over what it calls.
+@export("fleam_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4253_5647 {
+        let none: [u8; 1] = [0]
+        let out: [u8; 1] = [0]
+        let _ = optimize_export(none, none, mut out)
+    }
+    0x4253_5647
+}
