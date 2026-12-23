@@ -1,0 +1,29 @@
+# Builds a tagged version and attaches it to a draft release. A person reviews the draft and
+# publishes it, and publishes the npm package by hand: see CONTRIBUTING.md.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+      - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
+      - name: Install the WebAssembly linker
+        run: sudo apt-get update && sudo apt-get install --yes lld
+      - run: tools/build.sh
+      - run: node --test tests/
+      - run: tools/package.sh "${GITHUB_REF_NAME#v}"
+      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." dist/*
+        env:
+          GH_TOKEN: ${{ github.token }}

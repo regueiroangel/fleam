@@ -1,0 +1,34 @@
+name: Something is wrong
+description: Output that differs from SVGO, a changed image, a crash or a wrong message
+labels: [bug]
+body:
+  - type: textarea
+    id: input
+    attributes:
+      label: The SVG
+      description: Paste it, or attach the file as a .zip. The smaller, the better.
+      render: xml
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Command or configuration
+      placeholder: fleam icon.svg -o - --multipass
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What you got and what you expected
+      description: If SVGO gives the expected output, say which version of SVGO.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: fleam version and system
+      placeholder: 0.1.0, npm package, Node.js 24, Linux
+    validations:
+      required: true
