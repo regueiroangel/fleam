@@ -1,13 +1,14 @@
 <div align="center">
 
-<img src="assets/logo.svg" width="96" height="96" alt="">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.png">
+  <img src="assets/banner-light.png" alt="fleam — The output of SVGO, twelve times faster." width="820">
+</picture>
 
-# fleam
-
-**The output of [SVGO](https://github.com/svg/svgo), twelve times faster.**
+<br>
 
 [![CI](https://github.com/regueiroangel/fleam/actions/workflows/ci.yml/badge.svg)](https://github.com/regueiroangel/fleam/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-d7263d)](LICENSE)
 
 </div>
 
