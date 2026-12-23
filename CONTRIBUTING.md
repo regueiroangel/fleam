@@ -20,6 +20,8 @@ blood lint                   # must report nothing
 npx prettier --write .       # JavaScript only
 ```
 
+`tools/windows/fleam.iss` builds the Windows installer from `build/fleam.exe` with Inno Setup 6 (`iscc /DMyAppVersion=0.1.0 tools\windows\fleam.iss`). CI builds it and checks that it installs, registers in Installed apps, adds `fleam` to `PATH`, and uninstalls cleanly on Windows.
+
 `source env.sh` puts Blood on the `PATH`. If `wasm-ld` has another name on your system, set `BLOOD_WASM_LD` to its path. Set `CHROME` to a Chrome or Chromium program to run the browser test too.
 
 ## Changing the output

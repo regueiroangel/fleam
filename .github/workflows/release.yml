@@ -32,3 +32,42 @@ jobs:
       - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes "See CHANGELOG.md." dist/*
         env:
           GH_TOKEN: ${{ github.token }}
+
+  windows-installer:
+    needs: release
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP\innosetup.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe -OutFile $setup
+          Start-Process -FilePath $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/DIR=$env:RUNNER_TEMP\InnoSetup" -Wait
+      - name: Add the Windows installer to the draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart('v')
+          $assets = "$env:RUNNER_TEMP\assets"
+          New-Item -ItemType Directory -Force $assets | Out-Null
+          gh release download $tag --repo "${{ github.repository }}" --dir $assets
+          $zip = Get-ChildItem "$assets\fleam-*-windows-x86_64.zip" | Select-Object -First 1
+          $unpacked = "$env:RUNNER_TEMP\unpacked"
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $unpacked -Force
+          New-Item -ItemType Directory -Force build | Out-Null
+          $exe = Get-ChildItem $unpacked -Recurse -Filter fleam.exe | Select-Object -First 1
+          Copy-Item -LiteralPath $exe.FullName -Destination build\fleam.exe
+          & "$env:RUNNER_TEMP\InnoSetup\ISCC.exe" "/DMyAppVersion=$version" "tools\windows\fleam.iss"
+          $installer = Get-ChildItem dist\fleam-*-windows-x86_64-setup.exe | Select-Object -First 1
+          Copy-Item -LiteralPath $installer.FullName -Destination $assets
+          $lines = Get-ChildItem $assets -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          [IO.File]::WriteAllText("$assets\SHA256SUMS.txt", ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+          gh release upload $tag --repo "${{ github.repository }}" "$assets\SHA256SUMS.txt" (Join-Path $assets $installer.Name) --clobber

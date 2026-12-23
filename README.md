@@ -40,6 +40,12 @@ The command is then in `build/fleam`. The npm package is in `npm/`: add it to a 
 
 To cross-compile a single `build/fleam.exe` for Windows x86-64 from Linux, run `tools/build-windows.sh`. It downloads the Windows CRT and SDK through [xwin](https://github.com/Jake-Shadle/xwin), which accepts Microsoft's license, and links the C runtime statically so the executable does not need Visual C++ Redistributable. The Windows build uses generic x86-64 code, so it also runs on CPUs without AVX2.
 
+On Windows, download and run `fleam-0.1.0-windows-x86_64-setup.exe` from the releases page. It installs `fleam` for the current user, adds it to the `PATH`, creates a Start Menu shortcut, and appears in **Settings → Apps → Installed apps** with an uninstaller. To build the installer yourself with [Inno Setup](https://jrsoftware.org/isinfo.php) 6 after building `build/fleam.exe`, run:
+
+```powershell
+iscc /DMyAppVersion=0.1.0 tools\windows\fleam.iss
+```
+
 ## Command
 
 ```sh
