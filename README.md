@@ -27,7 +27,7 @@ fleam makes SVG files smaller. It is a port of SVGO's default preset to [Blood](
 
 ## Install
 
-fleam is not on npm or in any package manager yet. To build it you need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 16 or later, LLD and Node.js:
+fleam is not on npm or in any package manager yet. To build it you need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js:
 
 ```sh
 git clone https://github.com/regueiroangel/fleam

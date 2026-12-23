@@ -9,7 +9,7 @@ Attach the smallest SVG that shows it.
 
 ## Setting up
 
-You need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 16 or later, LLD and Node.js 22 or later. LLD has to be on the `PATH` as `ld.lld` and `wasm-ld`: without the first, `blood test` cannot link.
+You need Linux on x86-64 (AVX2), [Blood](https://github.com/anomalyco/blood) 0.0.19, Clang 19 or later, LLD and Node.js 22 or later. LLD has to be on the `PATH` as `ld.lld` and `wasm-ld`: without the first, `blood test` cannot link.
 
 ```sh
 tools/build.sh         # build/fleam, build/fleam.wasm and npm/
