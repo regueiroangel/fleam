@@ -77,7 +77,7 @@ test('--folder, --recursive and --exclude choose files', (t) => {
   assert.deepEqual(fs.readdirSync(path.join(cwd, 'deep'), { recursive: true }).sort(), [
     'a.svg',
     'sub',
-    'sub/c.svg',
+    path.join('sub', 'c.svg'),
   ]);
   assert.equal(read(cwd, 'in/a.svg'), RECT);
 });
