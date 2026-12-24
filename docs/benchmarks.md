@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured on 24 December 2026, on a Linux desktop with 16 hardware threads, with fleam's unreleased code after 0.1.1, oxvg 0.0.11 and SVGO's main branch at `8b555c5` on Node.js 26. Every tool runs its default preset, once per file. Times are medians.
+Measured on 24 December 2026, on a Linux desktop with 16 hardware threads, with fleam 0.1.2, oxvg 0.0.11 and SVGO's main branch at `8b555c5` on Node.js 26. Every tool runs its default preset, once per file. Times are medians.
 
 ## Speed
 

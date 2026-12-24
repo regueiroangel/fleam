@@ -1,7 +1,7 @@
 /// Command line front end for `fleam`.
 Package {
     name: "fleam-cli"
-    version: "0.1.1"
+    version: "0.1.2"
     entry: "fleam.cli.main"
     deps: [Dep { name: "fleam", source: .Path { path: "../core" } }]
 }

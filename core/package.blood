@@ -1,6 +1,6 @@
 /// SVG optimizer core: a port of SVGO's parser, stringifier and plugins. No host access.
 Package {
     name: "fleam"
-    version: "0.1.1"
+    version: "0.1.2"
     caps: []
 }

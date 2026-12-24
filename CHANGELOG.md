@@ -4,6 +4,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-24
+
 ### Changed
 
 - Improved speed on the corpus (0.70 s → 0.63 s single-threaded), large maps (1.70 s → 1.46 s) and Node.js WebAssembly (1.10 s → 0.94 s) by reading and writing numbers eight bytes at a time, keeping path coordinates in thousandths while `convertPathData` compares lengths, rounding arguments with SIMD and filling path items in place.
