@@ -1,18 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="700" height="140" viewBox="0 0 700 140" role="img" aria-label="fleam 0.70 seconds, oxvg 3.44 seconds, svgo 15.09 seconds" font-family="system-ui, sans-serif" font-size="14">
+<svg xmlns="http://www.w3.org/2000/svg" width="700" height="140" viewBox="0 0 700 140" role="img" aria-label="fleam 0.63 seconds, oxvg 3.53 seconds, svgo 13.13 seconds" font-family="system-ui, sans-serif" font-size="14">
   <g fill="#1f2328" font-weight="600">
     <text x="58" y="27" text-anchor="end">fleam</text>
-    <rect x="70" y="14" width="25.0" height="18" rx="3" fill="#d7263d"/>
-    <text x="105" y="27">0.70 s</text>
+    <rect x="70" y="14" width="25.7" height="18" rx="3" fill="#d7263d"/>
+    <text x="105.7" y="27">0.63 s</text>
   </g>
   <g fill="#1f2328">
     <text x="58" y="61" text-anchor="end">oxvg</text>
-    <rect x="70" y="48" width="123.1" height="18" rx="3" fill="#aab4bf"/>
-    <text x="203.1" y="61">3.44 s</text>
+    <rect x="70" y="48" width="145.0" height="18" rx="3" fill="#aab4bf"/>
+    <text x="225" y="61">3.53 s</text>
   </g>
   <g fill="#1f2328">
     <text x="58" y="95" text-anchor="end">svgo</text>
     <rect x="70" y="82" width="540.0" height="18" rx="3" fill="#aab4bf"/>
-    <text x="620" y="95">15.09 s</text>
+    <text x="620" y="95">13.13 s</text>
   </g>
   <text x="70" y="130" font-size="12" fill="#59636e">Optimizing 1290 SVG files with the default preset on one thread. Less is better.</text>
 </svg>

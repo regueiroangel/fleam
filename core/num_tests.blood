@@ -22,6 +22,10 @@ test "numbers print as in JavaScript" {
     assert shown(0.1 + 0.2, false) == "0.30000000000000004"
     assert shown(1.2345678901234567e30, false) == "1.2345678901234567e+30"
     assert shown(1000000.25, false) == "1000000.25"
+    assert shown(-1e300, true) == "-1e+300"
+    assert shown(100000000000000000000.0, false) == "100000000000000000000"
+    assert shown(-0.00000123456, true) == "-.00000123456"
+    assert shown(12345.678901, true) == "12345.678901"
 }
 
 test "rounding matches JavaScript" {
@@ -45,4 +49,36 @@ test "numbers parse" {
     assert parse_number(b"5.").is_some()
     assert parse_number(b"5px").is_none()
     assert (parse_number(b"0.1234567890123456789") ?? 0.0) == 0.12345678901234568
+}
+
+/// `text` is read once with the end of the input right behind it and once with room
+/// for the reader that takes eight bytes at a time.
+fn reads_alike(text: str) -> bool {
+    let a = scan_number(text, 0)
+    let b = scan_number("$text,                       ", 0)
+    a.value == b.value && a.end == b.end && a.end == text.len()
+}
+
+test "numbers read alike near the end of the input" {
+    for text in ["0", "-0", "7", "-7", "+7", "1234567", "12345678", ".5", "-.5", "5.", "0.1234567", "0.12345678",
+        "1234567.1234567", "12345678.12345678", "1e3", "1.5e-3", "-12.75E+2", "0000001.50", "99999999999999999999"] {
+        assert reads_alike(text)
+    }
+    for i in 0..20000 {
+        let n = i * 7919
+        assert reads_alike("${n / 1000}.${n % 1000}")
+        assert reads_alike("-.$n")
+    }
+}
+
+test "thousandths print and read back" {
+    let scratch = std.bytes.Bytes.new()
+    for i in 0..60000 {
+        let n = i * 37
+        let x = n.to_f64() / 1e3
+        assert scan_number(shown(x, false), 0).value == x
+        assert scan_number(shown(-x, true), 0).value == -x
+        assert num_len(x, true, mut scratch) == shown(x, true).len()
+        assert num_len(-x, false, mut scratch) == shown(-x, false).len()
+    }
 }

@@ -56,10 +56,11 @@ pub fn parse_path(s: [u8], mut out: Vec<PathItem>, most: u64) {
     let cmd: u8 = 0
     let want: u8 = 0
     let have: u8 = 0
-    let args = ZERO7
     let can_comma = false
     let had_comma = false
-    while i < n && out.len() < most {
+    // The command being read sits at the end of `out` once it has a first argument.
+    let at: u64 = 0
+    while i < n && (have != 0 || out.len() < most) {
         let c = s[i]
         if is_ws(c) {
             i += 1
@@ -99,20 +100,24 @@ pub fn parse_path(s: [u8], mut out: Vec<PathItem>, most: u64) {
         }
         // Arguments after a closepath are read and never used.
         if want == 0 { break }
-        args[have.to_u64()] = v
+        if have == 0 {
+            at = out.len()
+            out.push(PathItem.of(cmd, want, ZERO7))
+        }
+        out[at].args[have.to_u64()] = v
         have += 1
         can_comma = true
         had_comma = false
         if have == want {
             if cmd == 'a' || cmd == 'A' {
-                args[0] = args[0].abs()
-                args[1] = args[1].abs()
+                out[at].args[0] = out[at].args[0].abs()
+                out[at].args[1] = out[at].args[1].abs()
             }
-            out.push(PathItem.of(cmd, want, args))
             if cmd == 'M' { cmd = 'L' } else if cmd == 'm' { cmd = 'l' }
             have = 0
         }
     }
+    if have != 0 { out.truncate(at) }
     if out.len() > 0 && out[0].cmd == 'm' { out[0].cmd = 'M' }
 }
 
@@ -127,23 +132,9 @@ pub struct NumberStyle {
 /// The length of `x` as `push_num` writes it.
 pub fn num_len(x: f64, strip: bool, mut scratch: std.bytes.Bytes) -> u64 {
     let a = x.abs()
-    let sign: u64 = if x < 0.0 { 1 } else { 0 }
     if a < 1e6 {
-        let whole_f = a.trunc()
-        if whole_f == a {
-            let w = whole_f.to_u32()
-            let digits: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else { 1 }
-            return sign + digits
-        }
-        let t = (a * 1e3 + 0.5).floor()
-        if t / 1e3 == a {
-            let v = t.to_u32()
-            let w = v / 1000
-            let f = v - w * 1000
-            let whole: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else if w > 0 || f == 0 || !strip { 1 } else { 0 }
-            let frac: u64 = if f == 0 { 0 } else if f % 10 != 0 { 4 } else if f % 100 != 0 { 3 } else { 2 }
-            return sign + whole + frac
-        }
+        let milli = js_round(a * 1e3)
+        if milli / 1e3 == a { return (if x < 0.0 { 1u64 } else { 0u64 }) + milli_len(milli.to_u32(), strip) }
     }
     scratch.clear()
     push_num(mut scratch, x, strip)
@@ -176,58 +167,14 @@ priv fn push_path_arg_slow(mut out: std.bytes.Bytes, raw: f64, precision: i64, p
     is_fraction(x)
 }
 
+@inline
 priv fn push_path_arg(mut out: std.bytes.Bytes, raw: f64, precision: i64, p: u32, k: u64, arc: bool, prev_frac: bool) -> bool {
     if precision == 3 && raw.abs() < 1e6 {
         let s = js_round(raw * 1e3)
-        let neg = s < 0.0
-        let n = (if neg { -s } else { s }).to_u32()
-        let w = n / 1000
-        let f = n - w * 1000
-        let tight = k == 0 || neg || (arc && (k % 7 == 4 || k % 7 == 5)) || (prev_frac && !neg && w == 0 && f != 0)
-        let buf: [u8; 17] = [0; 17]
-        let pos: u64 = 13
-        let end: u64 = 13
-        if f != 0 {
-            let d1 = f / 100
-            let r1 = f - d1 * 100
-            buf[13] = '.'
-            buf[14] = d1.to_u8() + '0'
-            end = 15
-            if r1 != 0 {
-                let d2 = r1 / 10
-                let d3 = r1 - d2 * 10
-                buf[15] = d2.to_u8() + '0'
-                end = 16
-                if d3 != 0 {
-                    buf[16] = d3.to_u8() + '0'
-                    end = 17
-                }
-            }
-        }
-        if w != 0 || f == 0 {
-            if w == 0 {
-                pos -= 1
-                buf[pos] = '0'
-            } else {
-                let v = w
-                while v != 0 {
-                    let q = v / 10
-                    pos -= 1
-                    buf[pos] = (v - q * 10).to_u8() + '0'
-                    v = q
-                }
-            }
-        }
-        if neg {
-            pos -= 1
-            buf[pos] = '-'
-        }
-        if !tight {
-            pos -= 1
-            buf[pos] = ' '
-        }
-        out.push_bytes(buf[pos..end])
-        return f != 0
+        let n = s.abs().to_u32()
+        let tight = k == 0 || (arc && (k % 7 == 4 || k % 7 == 5)) || (prev_frac && n != 0 && n < 1000)
+        push_milli(mut out, if s < 0.0 { '-' } else if tight { 0 } else { ' ' }, n, true)
+        return n % 1000 != 0
     }
     push_path_arg_slow(mut out, raw, precision, p, k, arc, prev_frac)
 }

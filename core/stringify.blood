@@ -67,6 +67,16 @@ priv fn push_indent(w: Writer, level: u32, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Writes the markup of a node other than an element or text. Few files have one that
+/// survives the plugins, so it stays out of the loop over the children.
+@inline(never)
+priv fn push_marked(mut out: std.bytes.Bytes, open: str, s: [u8], close: str, eol: str) {
+    out.push_str(open)
+    out.push_bytes(s)
+    out.push_str(close)
+    out.push_str(eol)
+}
+
 priv fn push_children(d: Doc, parent: u32, mut w: Writer, level: u32, mut out: std.bytes.Bytes) {
     let i = d.node(parent).first
     while i != NIL {
@@ -78,32 +88,16 @@ priv fn push_children(d: Doc, parent: u32, mut w: Writer, level: u32, mut out: s
                 push_escaped(mut out, d.text(n.text), w.esc_text)
                 if w.context == NIL { out.push_str(w.eol) }
             }
-            .Doctype => {
-                out.push_str("<!DOCTYPE")
-                out.push_bytes(d.text(n.text))
-                out.push_byte('>')
-                out.push_str(w.eol)
-            }
+            .Doctype => push_marked(mut out, "<!DOCTYPE", d.text(n.text), ">", w.eol)
             .Instruction => {
                 out.push_str("<?")
                 out.push_bytes(d.names.text_of(n.name))
-                out.push_byte(' ')
-                out.push_bytes(d.text(n.text))
-                out.push_str("?>")
-                out.push_str(w.eol)
+                push_marked(mut out, " ", d.text(n.text), "?>", w.eol)
             }
-            .Comment => {
-                out.push_str("<!--")
-                out.push_bytes(d.text(n.text))
-                out.push_str("-->")
-                out.push_str(w.eol)
-            }
+            .Comment => push_marked(mut out, "<!--", d.text(n.text), "-->", w.eol)
             .Cdata => {
                 push_indent(w, level, mut out)
-                out.push_str("<![CDATA[")
-                out.push_bytes(d.text(n.text))
-                out.push_str("]]>")
-                out.push_str(w.eol)
+                push_marked(mut out, "<![CDATA[", d.text(n.text), "]]>", w.eol)
             }
             .Root => {}
         }

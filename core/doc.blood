@@ -43,12 +43,30 @@ pub struct Names {
     pub table: Vec<u32>
 }
 
+/// Reads eight bytes at a time; `tools/gen/names.mjs` has the same function.
 @inline @overflow(wrap)
 pub fn hash_bytes(s: [u8]) -> u32 {
-    let h: u32 = 0x811c_9dc5
-    for c in s { h = (h ^ c.to_u32()) * 0x0100_0193 }
-    h ^ (h >> 15)
+    let n = s.len()
+    let h = n
+    let tail: u64 = 0
+    if n >= 8 {
+        let i: u64 = 0
+        while i + 8 < n {
+            h = (h ^ std.bytes.load_u64_le(s, i)) * HASH_FACTOR
+            h = h ^ (h >> 32)
+            i += 8
+        }
+        tail = std.bytes.load_u64_le(s, n - 8)
+    } else if n >= 4 {
+        tail = std.bytes.load_u32_le(s, 0).to_u64() | (std.bytes.load_u32_le(s, n - 4).to_u64() << 32)
+    } else if n > 0 {
+        tail = s[0].to_u64() | (s[n >> 1].to_u64() << 8) | (s[n - 1].to_u64() << 16)
+    }
+    h = (h ^ tail) * HASH_FACTOR;
+    ((h >> 32) ^ (h >> 52)).to_u32()
 }
+
+const HASH_FACTOR: u64 = 0x9e37_79b9_7f4a_7c15
 
 /// The generated id of `s`, or `NIL`.
 pub fn find_static_name(s: [u8]) -> u32 { find_static(s, hash_bytes(s)) }

@@ -574,12 +574,12 @@ pub fn PathCache.load(c: PathCache, d: Doc, node: u32, value: Span, mut out: Vec
             for k in r.cmd_from.to_u64()..r.cmd_to.to_u64() {
                 let cmd = c.cmds[k]
                 let n = path_arity(cmd)
-                let a = ZERO7
+                let at = out.len()
+                out.push(PathItem.of(cmd, n, ZERO7))
                 for j in 0..n.to_u64() {
-                    a[j] = c.args[ap]
+                    out[at].args[j] = c.args[ap]
                     ap += 1
                 }
-                out.push(PathItem.of(cmd, n, a))
             }
             for k in r.curve_from.to_u64()..r.curve_to.to_u64() {
                 let pair = c.curves[k]

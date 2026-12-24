@@ -112,15 +112,31 @@ for (const n of list) {
   if (seen.has(i)) throw Error(`identifier clash: ${n} / ${seen.get(i)}`);
   seen.set(i, n);
 }
-const fnv = (s) => {
-  let h = 0x811c9dc5;
-  for (const b of Buffer.from(s)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
-  return h;
+/** `hash_bytes` of core/doc.blood. */
+const hash = (name) => {
+  const bytes = Buffer.from(name);
+  const n = bytes.length;
+  const mix = (h, word) => BigInt.asUintN(64, (h ^ word) * 0x9e3779b97f4a7c15n);
+  let h = BigInt(n);
+  let tail = 0n;
+  if (n >= 8) {
+    for (let i = 0; i + 8 < n; i += 8) {
+      h = mix(h, bytes.readBigUInt64LE(i));
+      h ^= h >> 32n;
+    }
+    tail = bytes.readBigUInt64LE(n - 8);
+  } else if (n >= 4) {
+    tail = BigInt(bytes.readUInt32LE(0)) | (BigInt(bytes.readUInt32LE(n - 4)) << 32n);
+  } else if (n > 0) {
+    tail = BigInt(bytes[0] | (bytes[n >> 1] << 8) | (bytes[n - 1] << 16));
+  }
+  h = mix(h, tail);
+  return Number((h >> 32n) ^ (h >> 52n));
 };
 const SIZE = 1024;
 const table = new Array(SIZE).fill(0);
 list.forEach((n, i) => {
-  let p = (fnv(n) ^ (fnv(n) >>> 15)) & (SIZE - 1);
+  let p = hash(n) & (SIZE - 1);
   while (table[p]) p = (p + 1) & (SIZE - 1);
   table[p] = i + 1;
 });

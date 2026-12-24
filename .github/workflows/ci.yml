@@ -53,7 +53,7 @@ jobs:
         with:
           node-version: 24
       - uses: anomalyco/blood/.github/actions/setup-blood@2d107f137191b2c89b36998034017627a48fbf34 # v0.0.19
-      - run: mkdir -p build && blood build fleam.cli.main --release --opt 3 --lto full -o build/fleam
+      - run: mkdir -p build && blood build fleam.cli.main --release --opt 2 --lto full -o build/fleam
       - run: node --test tests/cli.test.mjs tests/config.test.mjs
       - name: Package
         run: |

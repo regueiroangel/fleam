@@ -39,6 +39,7 @@ struct Rounding {
     low: f64
     mid: f64
     high: f64
+    /// The least distance, in units of `high`, that `Math.round` takes to `error` or more.
     err_high: f64
 }
 
@@ -70,53 +71,98 @@ pub fn PathWork.new() -> PathWork { PathWork { items: [], pos: [], order: [], ke
 
 const PI: f64 = 3.141592653589793
 
-@inline
-priv fn Rounding.one(r: Rounding, x: f64) -> f64 {
-    if !r.strong { return js_round(x) }
-    if x.trunc() == x && x.abs() < 1e12 { return x }
-    let xm = x * r.mid
-    let fm = js_round(xm)
-    if xm.abs() < 1e12 {
-        let fl = js_round(x * r.low)
-        if (10.0 * fl - xm).abs() > 1.05 { return fm / r.mid }
-        let fixed = fm / r.mid
-        if fixed == x { return x }
-        let rounded = fl / r.low
-        return if js_round((rounded - x).abs() * r.high) >= r.err_high { fixed } else { rounded }
-    }
-    let fixed = fm / r.mid
-    if fixed == x { return x }
+/// Rounds to the precision, or to one digit less when that is as close as `error` allows. There
+/// are no branches, so that `Rounding.all` compiles to vector code.
+@inline(always)
+priv fn Rounding.strong_one(r: Rounding, x: f64) -> f64 {
+    let fixed = js_round(x * r.mid) / r.mid
     let rounded = js_round(x * r.low) / r.low
-    if js_round((rounded - x).abs() * r.high) >= r.err_high { fixed } else { rounded }
-}
-
-/// Returns `Rounding.one(r, x) * 1000` as an integer for `r.strong && r.p == 3 && x.abs() < 1e6`.
-@inline
-priv fn round_milli(r: Rounding, x: f64) -> i64 {
-    let xm = x * 1e3
-    let fm = js_round(xm)
-    let fl = js_round(x * 100.0)
-    if (10.0 * fl - xm).abs() > 1.05 { return fm.to_i64() }
-    let fixed = fm / 1e3
-    if fixed == x { return fm.to_i64() }
-    let rounded = fl / 100.0
-    if js_round((rounded - x).abs() * 1e4) >= r.err_high { fm.to_i64() } else { fl.to_i64() * 10 }
+    let whole = x.trunc() == x && x.abs() < 1e12
+    let best = if (rounded - x).abs() * r.high >= r.err_high { fixed } else { rounded }
+    if whole || fixed == x { x } else { best }
 }
 
 @inline
-priv fn milli_num_len(m: i64, strip: bool) -> (u64, bool, bool, bool) {
-    let neg = m < 0
-    let v = (if neg { -m } else { m }).to_u32()
-    let w = v / 1000
-    let f = v - w * 1000
-    let sign: u64 = if neg { 1 } else { 0 }
-    let whole: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else if w > 0 || f == 0 || !strip { 1 } else { 0 }
-    let frac: u64 = if f == 0 { 0 } else if f % 10 != 0 { 4 } else if f % 100 != 0 { 3 } else { 2 };
-    (sign + whole + frac, neg, w == 0 && f != 0, f != 0)
+priv fn Rounding.one(r: Rounding, x: f64) -> f64 { if r.strong { r.strong_one(x) } else { js_round(x) } }
+
+/// Rounds the `n` arguments in place. Those past `n` may change too: they are never read.
+@inline
+priv fn Rounding.all(r: Rounding, mut a: [f64; 7], n: u64) {
+    if r.strong {
+        for i in 0u64..4 { a[i] = r.strong_one(a[i]) }
+        if n > 4 { for i in 4u64..7 { a[i] = r.strong_one(a[i]) } }
+    } else {
+        for i in 0..n { a[i] = js_round(a[i]) }
+    }
 }
 
+/// Writes `strong_one` of the arguments, in thousandths, to `m`. For three decimals only. The answer
+/// is false, and `m` useless, when a number is too big or too close to call without dividing.
 @inline
-priv fn Rounding.all(r: Rounding, mut a: [f64], n: u64) { for i in 0..n { a[i] = r.one(a[i]) } }
+priv fn to_millis(a: [f64; 7], n: u64, mut m: [f64; 7]) -> bool {
+    let (low, sure) = millis_of(std.simd.f64x4.load_slice(a, 0))
+    std.simd.f64x4.store_slice(low, mut m, 0)
+    if n <= 4 { return sure }
+    let (high, sure_high) = millis_of(std.simd.f64x4.from_array([a[4], a[5], a[6], 0.0]))
+    m[4] = high.lane(0)
+    m[5] = high.lane(1)
+    m[6] = high.lane(2)
+    sure && sure_high
+}
+
+@inline(always)
+priv fn millis_of(x: simd<f64, 4>) -> (simd<f64, 4>, bool) {
+    let exact = x * std.simd.f64x4.splat(1e3)
+    let fixed = round_lanes(exact)
+    let rounded = round_lanes(x * std.simd.f64x4.splat(100.0)) * std.simd.f64x4.splat(10.0)
+    // One digit less will do when it is nearer than 0.95 thousandths.
+    let far = (rounded - exact).abs()
+    let sure = (x.abs() < 1e6).all() && ((far - std.simd.f64x4.splat(0.95)).abs() > 1e-5).all();
+    (std.simd.f64x4.select(far >= 0.95, fixed, rounded), sure)
+}
+
+/// `js_round` of four numbers below 2 ** 51.
+@inline(always)
+priv fn round_lanes(x: simd<f64, 4>) -> simd<f64, 4> {
+    // Adding 1.5 * 2 ** 52 leaves no room for a fraction, and rounds ties to even.
+    let big = std.simd.f64x4.splat(6_755_399_441_055_744.0)
+    let even = (x + big) - big
+    std.simd.f64x4.select((x - even) >= 0.5, even + std.simd.f64x4.splat(1.0), even)
+}
+
+/// The length of the first `n` numbers of `m`, given in thousandths, as `args_len` counts it.
+@inline
+priv fn millis_len(m: [f64; 7], n: u64, st: NumberStyle) -> u64 {
+    let total: u64 = 0
+    let prev_frac = false
+    for j in 0..n {
+        let v = m[j].abs().to_u32()
+        let neg = m[j] < 0.0
+        let tight = j == 0 || (st.negative_extra_space && (neg || (st.leading_zero && prev_frac && v != 0 && v < 1000)))
+        total += milli_len(v, st.leading_zero) + (if neg { 1u64 } else { 0u64 }) + (if tight { 0u64 } else { 1u64 })
+        prev_frac = v % 1000 != 0
+    }
+    total
+}
+
+/// Adds a point to the coordinates of a relative command.
+@inline
+priv fn shift_args(cmd: u8, mut a: [f64; 7], x: f64, y: f64) {
+    match cmd {
+        'h' => { a[0] += x }
+        'v' => { a[0] += y }
+        'a' => {
+            a[5] += x
+            a[6] += y
+        }
+        _ => {
+            for i in 0u64..3 {
+                a[i * 2] += x
+                a[i * 2 + 1] += y
+            }
+        }
+    }
+}
 
 /// `Math.hypot` as V8 computes it.
 pub fn js_hypot(a: f64, b: f64) -> f64 {
@@ -322,6 +368,9 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
     let st = NumberStyle { leading_zero: o.leading_zero, negative_extra_space: o.negative_extra_space }
     let error = r.error
     let rel: [f64; 2] = [0.0, 0.0]
+    // With three decimals, `rel` rounded, in thousandths: adding to it needs no rounding.
+    let thousandths = r.strong && r.p == 3
+    let rel_milli: [f64; 2] = [0.0, 0.0]
     let path_base: [f64; 2] = [0.0, 0.0]
     let prev: u32 = NIL
     let q_prev: Option<[f64; 2]> = .None
@@ -342,6 +391,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
         let next: u32 = if at + 1 < w.order.len() { w.order[at + 1] } else { NIL }
         if cmd == 'z' || cmd == 'Z' {
             rel = path_base
+            rel_milli = [js_round(rel[0] * 1e3), js_round(rel[1] * 1e3)]
             if prev_cmd == 'z' || prev_cmd == 'Z' { continue }
         } else {
             let sdata = first6(data)
@@ -455,6 +505,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                             let p = w.items[prev.to_u64()]
                             rel[0] += first.args[5] - from_end(p.args, p.n, 2)
                             rel[1] += first.args[6] - from_end(p.args, p.n, 1)
+                            rel_milli = [js_round(rel[0] * 1e3), js_round(rel[1] * 1e3)]
                             p.cmd = 'a'
                             p.n = 7
                             p.args = first.args
@@ -487,7 +538,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         if !have_arc { continue }
                         cmd = 'a'
                         n = 7
-                        data = arc.args
+                        w.items[ii].args = arc.args
                         coords = arc_coords
                     }
                 }
@@ -496,49 +547,47 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
             // Round relative coordinates against the rounded position, so errors do not add up.
             if r.on {
                 let len = n.to_u64()
-                match cmd {
-                    'M' => {}
-                    'h' => { data[0] += base[0] - rel[0] }
-                    'v' => { data[0] += base[1] - rel[1] }
-                    'a' => {
-                        data[5] += base[0] - rel[0]
-                        data[6] += base[1] - rel[1]
+                if cmd != 'M' { shift_args(cmd, mut w.items[ii].args, base[0] - rel[0], base[1] - rel[1]) }
+                let m = ZERO7
+                if thousandths && rel_milli[0].abs() < 1e9 && rel_milli[1].abs() < 1e9 && to_millis(w.items[ii].args, len, mut m) {
+                    if cmd == 'h' {
+                        rel_milli[0] += m[0]
+                    } else if cmd == 'v' {
+                        rel_milli[1] += m[0]
+                    } else {
+                        rel_milli[0] += m[len - 2]
+                        rel_milli[1] += m[len - 1]
                     }
-                    _ => {
-                        let dx = base[0] - rel[0]
-                        let dy = base[1] - rel[1]
-                        let i: u64 = 0
-                        while i < len {
-                            data[i] += dx
-                            data[i + 1] += dy
-                            i += 2
-                        }
-                    }
-                }
-                r.all(mut data, len)
-                if cmd == 'h' {
-                    rel[0] += data[0]
-                } else if cmd == 'v' {
-                    rel[1] += data[0]
+                    rel = [rel_milli[0] / 1e3, rel_milli[1] / 1e3]
+                    for i in 0u64..4 { w.items[ii].args[i] = m[i] / 1e3 }
+                    if len > 4 { for i in 4u64..7 { w.items[ii].args[i] = m[i] / 1e3 } }
                 } else {
-                    rel[0] += data[len - 2]
-                    rel[1] += data[len - 1]
+                    r.all(mut w.items[ii].args, len)
+                    if cmd == 'h' {
+                        rel[0] += w.items[ii].args[0]
+                    } else if cmd == 'v' {
+                        rel[1] += w.items[ii].args[0]
+                    } else {
+                        rel[0] += w.items[ii].args[len - 2]
+                        rel[1] += w.items[ii].args[len - 1]
+                    }
+                    rel = [r.one(rel[0]), r.one(rel[1])]
+                    rel_milli = [js_round(rel[0] * 1e3), js_round(rel[1] * 1e3)]
                 }
-                rel[0] = r.one(rel[0])
-                rel[1] = r.one(rel[1])
                 if cmd == 'm' || cmd == 'M' { path_base = rel }
             }
 
-            let sagitta = if cmd == 'a' { sagitta_of(data, error) } else { 0.0 / 0.0 }
+            let sagitta = if cmd == 'a' { sagitta_of(w.items[ii].args, error) } else { 0.0 / 0.0 }
             if o.smart_arc_rounding && r.on && r.p > 0 && !sagitta.is_nan() {
                 let p = r.p
                 loop {
-                    let radius = to_fixed(data[0], p)
-                    let probe = data
+                    let radius = to_fixed(w.items[ii].args[0], p)
+                    let probe = w.items[ii].args
                     probe[0] = radius
                     probe[1] = radius
                     if !((sagitta - sagitta_of(probe, error)).abs() < error) { break }
-                    data = probe
+                    w.items[ii].args[0] = radius
+                    w.items[ii].args[1] = radius
                     if p == 0 { break }
                     p -= 1
                 }
@@ -547,11 +596,11 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
             let next_cmd: u8 = if next == NIL { 0 } else { w.items[next.to_u64()].cmd }
             if o.straight_curves {
                 let line = false
-                if (cmd == 'c' && is_straight(data[..6], error)) || (cmd == 's' && is_straight(sdata, error)) {
-                    if next_cmd == 's' { fix_next(mut w, next, data, n) }
+                if (cmd == 'c' && is_straight(w.items[ii].args[..6], error)) || (cmd == 's' && is_straight(sdata, error)) {
+                    if next_cmd == 's' { fix_next(mut w, next, ii, n) }
                     line = true
-                } else if (cmd == 'q' && is_straight(data[..4], error)) || (cmd == 't' && prev_cmd != 'q' && prev_cmd != 't') {
-                    if cmd == 'q' && next_cmd == 't' { fix_next(mut w, next, data, n) }
+                } else if (cmd == 'q' && is_straight(w.items[ii].args[..4], error)) || (cmd == 't' && prev_cmd != 'q' && prev_cmd != 't') {
+                    if cmd == 'q' && next_cmd == 't' { fix_next(mut w, next, ii, n) }
                     if cmd == 't' && next_cmd == 't' {
                         let it = w.items[next.to_u64()]
                         it.cmd = 'q'
@@ -559,52 +608,52 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         w.items[next.to_u64()] = it
                     }
                     line = true
-                } else if cmd == 'a' && (data[0] == 0.0 || data[1] == 0.0 || sagitta < error) {
+                } else if cmd == 'a' && (w.items[ii].args[0] == 0.0 || w.items[ii].args[1] == 0.0 || sagitta < error) {
                     line = true
                 }
                 if line {
                     let len = n.to_u64()
-                    drop_first(mut data, len, len - 2)
+                    drop_first(mut w.items[ii].args, len, len - 2)
                     cmd = 'l'
                     n = 2
                 }
             }
 
             if o.convert_to_q && cmd == 'c' {
-                let x1 = 0.75 * (base[0] + data[0]) - 0.25 * base[0]
-                let x2 = 0.75 * (base[0] + data[2]) - 0.25 * (base[0] + data[4])
+                let x1 = 0.75 * (base[0] + w.items[ii].args[0]) - 0.25 * base[0]
+                let x2 = 0.75 * (base[0] + w.items[ii].args[2]) - 0.25 * (base[0] + w.items[ii].args[4])
                 if (x1 - x2).abs() < error * 2.0 {
-                    let y1 = 0.75 * (base[1] + data[1]) - 0.25 * base[1]
-                    let y2 = 0.75 * (base[1] + data[3]) - 0.25 * (base[1] + data[5])
+                    let y1 = 0.75 * (base[1] + w.items[ii].args[1]) - 0.25 * base[1]
+                    let y2 = 0.75 * (base[1] + w.items[ii].args[3]) - 0.25 * (base[1] + w.items[ii].args[5])
                     if (y1 - y2).abs() < error * 2.0 {
-                        let nd: [f64; 7] = [x1 + x2 - base[0], y1 + y2 - base[1], data[4], data[5], 0.0, 0.0, 0.0]
+                        let nd: [f64; 7] = [x1 + x2 - base[0], y1 + y2 - base[1], w.items[ii].args[4], w.items[ii].args[5], 0.0, 0.0, 0.0]
                         r.all(mut nd, 4)
-                        if args_len(nd[..4], st, mut w.scratch) < args_len(data[..6], st, mut w.scratch) {
-                            if next != NIL && w.items[next.to_u64()].cmd == 's' { fix_next(mut w, next, data, n) }
+                        if args_len(nd[..4], st, mut w.scratch) < args_len(w.items[ii].args[..6], st, mut w.scratch) {
+                            if next != NIL && w.items[next.to_u64()].cmd == 's' { fix_next(mut w, next, ii, n) }
                             cmd = 'q'
                             n = 4
-                            data = nd
+                            w.items[ii].args = nd
                         }
                     }
                 }
             }
 
             if o.line_shorthands && cmd == 'l' {
-                if data[1] == 0.0 {
+                if w.items[ii].args[1] == 0.0 {
                     cmd = 'h'
                     n = 1
-                } else if data[0] == 0.0 {
+                } else if w.items[ii].args[0] == 0.0 {
                     cmd = 'v'
-                    data[0] = data[1]
+                    w.items[ii].args[0] = w.items[ii].args[1]
                     n = 1
                 }
             }
 
             if o.collapse_repeated && !safe.marker_mid && (cmd == 'm' || cmd == 'h' || cmd == 'v') && prev != NIL && cmd == lower_cmd(prev_cmd) {
                 let p = prev.to_u64()
-                if cmd == 'm' || (w.items[p].args[0] >= 0.0) == (data[0] >= 0.0) {
-                    w.items[p].args[0] += data[0]
-                    if cmd == 'm' { w.items[p].args[1] += data[1] }
+                if cmd == 'm' || (w.items[p].args[0] >= 0.0) == (w.items[ii].args[0] >= 0.0) {
+                    w.items[p].args[0] += w.items[ii].args[0]
+                    if cmd == 'm' { w.items[p].args[1] += w.items[ii].args[1] }
                     w.pos[p].coords = coords
                     w.order[at] = prev
                     continue
@@ -612,33 +661,33 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
             }
 
             if o.curve_smooth_shorthands && prev != NIL {
-                let pa = w.items[prev.to_u64()].args
+                let p = prev.to_u64()
                 let smooth = false
                 if cmd == 'c' {
                     if prev_cmd == 'c' {
-                        smooth = (data[0] - -(pa[2] - pa[4])).abs() < error && (data[1] - -(pa[3] - pa[5])).abs() < error
+                        smooth = (w.items[ii].args[0] - -(w.items[p].args[2] - w.items[p].args[4])).abs() < error && (w.items[ii].args[1] - -(w.items[p].args[3] - w.items[p].args[5])).abs() < error
                     } else if prev_cmd == 's' {
-                        smooth = (data[0] - -(pa[0] - pa[2])).abs() < error && (data[1] - -(pa[1] - pa[3])).abs() < error
+                        smooth = (w.items[ii].args[0] - -(w.items[p].args[0] - w.items[p].args[2])).abs() < error && (w.items[ii].args[1] - -(w.items[p].args[1] - w.items[p].args[3])).abs() < error
                     } else {
-                        smooth = data[0].abs() < error && data[1].abs() < error
+                        smooth = w.items[ii].args[0].abs() < error && w.items[ii].args[1].abs() < error
                     }
                     if smooth {
                         cmd = 's'
-                        drop_first(mut data, 6, 2)
+                        drop_first(mut w.items[ii].args, 6, 2)
                         n = 4
                     }
                 } else if cmd == 'q' {
                     if prev_cmd == 'q' {
-                        smooth = (data[0] - (pa[2] - pa[0])).abs() < error && (data[1] - (pa[3] - pa[1])).abs() < error
+                        smooth = (w.items[ii].args[0] - (w.items[p].args[2] - w.items[p].args[0])).abs() < error && (w.items[ii].args[1] - (w.items[p].args[3] - w.items[p].args[1])).abs() < error
                     } else if prev_cmd == 't' {
                         if q_control is .Some(q) {
                             let guess = reflect(q, base)
-                            smooth = (guess[0] - (data[0] + base[0])).abs() < error && (guess[1] - (data[1] + base[1])).abs() < error
+                            smooth = (guess[0] - (w.items[ii].args[0] + base[0])).abs() < error && (guess[1] - (w.items[ii].args[1] + base[1])).abs() < error
                         }
                     }
                     if smooth {
                         cmd = 't'
-                        drop_first(mut data, 4, 2)
+                        drop_first(mut w.items[ii].args, 4, 2)
                         n = 2
                     }
                 }
@@ -646,7 +695,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
 
             let first_draw = prev_cmd == 'm' || prev_cmd == 'M'
             if o.remove_useless && (!safe.stroke || !first_draw || !safe.linecap) {
-                let useless = if cmd == 'a' { data[5] == 0.0 && data[6] == 0.0 } else { cmd != 'm' && cmd != 'M' && all_zero(data[..n.to_u64()]) }
+                let useless = if cmd == 'a' { w.items[ii].args[5] == 0.0 && w.items[ii].args[6] == 0.0 } else { cmd != 'm' && cmd != 'M' && all_zero(w.items[ii].args[..n.to_u64()]) }
                 if useless {
                     w.order[at] = prev
                     continue
@@ -662,7 +711,6 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
             }
             w.items[ii].cmd = cmd
             w.items[ii].n = n
-            w.items[ii].args = data
             w.pos[ii] = PathPos { base, coords }
         }
         if (cmd == 'z' || cmd == 'Z') && o.remove_useless {
@@ -671,7 +719,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
             if ok && (base[0] - coords[0]).abs() < error / 10.0 && (base[1] - coords[1]).abs() < error / 10.0 { continue }
         }
         q_prev = if cmd == 'q' {
-            .Some([data[0] + base[0], data[1] + base[1]])
+            .Some([w.items[ii].args[0] + base[0], w.items[ii].args[1] + base[1]])
         } else if cmd == 't' {
             if q_control is .Some(q) { .Some(reflect(q, base)) } else { .Some(coords) }
         } else {
@@ -682,10 +730,19 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
     }
 }
 
-priv fn fix_next(mut w: PathWork, next: u32, data: [f64; 7], n: u8) {
+/// Gives `next` the control point it takes from the command at `from`, about to change.
+priv fn fix_next(mut w: PathWork, next: u32, from: u64, n: u8) {
     let it = w.items[next.to_u64()]
-    make_longhand(mut it, data, n)
+    make_longhand(mut it, w.items[from].args, n)
     w.items[next.to_u64()] = it
+}
+
+/// Does the relative form `it` join the command `p` before it without the space counted for it?
+priv fn keeps_space(o: ConvertPathData, it: PathItem, p: PathItem) -> bool {
+    if !o.negative_extra_space || it.cmd != p.cmd { return false }
+    let d = it.args[0]
+    let tail = from_end(p.args, p.n, 1)
+    d < 0.0 || (d > 0.0 && d < 1.0 && !tail.is_nan() && is_fraction(tail))
 }
 
 /// Switches commands to absolute coordinates where that is shorter.
@@ -704,64 +761,16 @@ priv fn to_mixed(mut w: PathWork, o: ConvertPathData, r: Rounding) {
         let n = it.n.to_u64()
         let base = w.pos[i].base
         let ab = it.args
-        match cmd {
-            'h' => { ab[0] += base[0] }
-            'v' => { ab[0] += base[1] }
-            'a' => {
-                ab[5] += base[0]
-                ab[6] += base[1]
-            }
-            _ => {
-                let j: u64 = 0
-                while j < n {
-                    ab[j] += base[0]
-                    ab[j + 1] += base[1]
-                    j += 2
-                }
-            }
-        }
+        shift_args(cmd, mut ab, base[0], base[1])
         if fast3 {
-            let ok_range = for j in 0..n {
-                if !(ab[j].abs() < 1e6 && it.args[j].abs() < 1e6) { break false }
-            } else {
-                true
-            }
-            if ok_range {
-                let re_dirty = cmd == 'm' || cmd == 'h' || cmd == 'v' || cmd == 'a'
-                let rl: u64 = 0
-                let prev_frac = false
-                for j in 0..n {
-                    let m = if re_dirty { round_milli(r, it.args[j]) } else { js_round(it.args[j] * 1e3).to_i64() }
-                    let (len, neg, sub1, is_frac) = milli_num_len(m, st.leading_zero)
-                    rl += len
-                    let tight = j == 0 || (st.negative_extra_space && (neg || (st.leading_zero && !neg && sub1 && prev_frac)))
-                    if !tight { rl += 1 }
-                    prev_frac = is_frac
-                }
-                let al: u64 = 0
-                prev_frac = false
-                for j in 0..n {
-                    let m = round_milli(r, ab[j])
-                    let (len, neg, sub1, is_frac) = milli_num_len(m, st.leading_zero)
-                    al += len
-                    let tight = j == 0 || (st.negative_extra_space && (neg || (st.leading_zero && !neg && sub1 && prev_frac)))
-                    if !tight { al += 1 }
-                    if al >= rl { break }
-                    prev_frac = is_frac
-                }
-                if al < rl {
-                    let absolute = true
-                    let p = w.items[prev]
-                    if o.negative_extra_space && cmd == p.cmd && al == rl - 1 {
-                        let d = it.args[0]
-                        let tail = from_end(p.args, p.n, 1)
-                        if d < 0.0 || (d > 0.0 && d < 1.0 && !tail.is_nan() && is_fraction(tail)) { absolute = false }
-                    }
-                    if absolute {
-                        r.all(mut ab, n)
-                        w.items[i].cmd = cmd - 32
-                        w.items[i].args = ab
-                    }
+            let am = ZERO7
+            let rm = ZERO7
+            if to_millis(ab, n, mut am) && to_millis(it.args, n, mut rm) {
+                let al = millis_len(am, n, st)
+                let rl = millis_len(rm, n, st)
+                if al < rl && !(al == rl - 1 && keeps_space(o, it, w.items[prev])) {
+                    w.items[i].cmd = cmd - 32
+                    for j in 0..n { w.items[i].args[j] = am[j] / 1e3 }
                 }
                 prev = i
                 continue
@@ -774,15 +783,7 @@ priv fn to_mixed(mut w: PathWork, o: ConvertPathData, r: Rounding) {
         if !absolute {
             let al = args_len(ab[..n], st, mut w.scratch)
             let rl = args_len(re[..n], st, mut w.scratch)
-            if al < rl {
-                absolute = true
-                let p = w.items[prev]
-                if o.negative_extra_space && cmd == p.cmd && al == rl - 1 {
-                    let d = it.args[0]
-                    let tail = from_end(p.args, p.n, 1)
-                    if d < 0.0 || (d > 0.0 && d < 1.0 && !tail.is_nan() && is_fraction(tail)) { absolute = false }
-                }
-            }
+            absolute = al < rl && !(al == rl - 1 && keeps_space(o, it, w.items[prev]))
         }
         if absolute {
             w.items[i].cmd = cmd - 32
@@ -809,7 +810,7 @@ pub fn convert_path_data(mut d: Doc, o: ConvertPathData, mut w: PathWork, mut ca
         low: pow10(if p > 0 { p - 1 } else { 0 })
         mid: pow10(p)
         high
-        err_high: if 10.0 / high >= error { 10.0 } else { 11.0 }
+        err_high: if 10.0 / high >= error { 9.5 } else { 10.5 }
     }
     let i: u32 = 0
     loop {

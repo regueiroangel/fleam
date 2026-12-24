@@ -57,4 +57,4 @@ export LIB="$X/crt/lib/x86_64;$X/sdk/lib/um/x86_64;$X/sdk/lib/ucrt/x86_64"
 export INCLUDE="$X/crt/include;$X/sdk/include/ucrt;$X/sdk/include/um;$X/sdk/include/shared"
 export BLOOD_CPU=${BLOOD_CPU:-generic}
 
-blood build fleam.cli.main --release --opt 3 --lto full --target x86_64-pc-windows-msvc -o "$ROOT/build/fleam.exe"
+blood build fleam.cli.main --release --opt 2 --lto full --target x86_64-pc-windows-msvc -o "$ROOT/build/fleam.exe"

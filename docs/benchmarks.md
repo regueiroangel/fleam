@@ -1,20 +1,22 @@
 # Benchmarks
 
-Measured on 24 December 2026, on a Linux desktop with 16 hardware threads, with fleam 0.1.1, oxvg 0.0.11 and SVGO's main branch at `8b555c5` on Node.js 26. Every tool runs its default preset, once per file. Times are medians.
+Measured on 24 December 2026, on a Linux desktop with 16 hardware threads, with fleam's unreleased code after 0.1.1, oxvg 0.0.11 and SVGO's main branch at `8b555c5` on Node.js 26. Every tool runs its default preset, once per file. Times are medians.
 
 ## Speed
 
 | Work | fleam | oxvg | SVGO |
 | --- | ---: | ---: | ---: |
-| 1290 files, 1 thread | 0.70 s | 3.44 s | 15.09 s |
-| 1290 files, 16 threads | 0.11 s | 0.52 s | no threads |
-| 3 maps, 73 MB, 1 thread | 1.70 s | 9.79 s | 36.66 s |
-| 3 maps, 73 MB, 16 threads | 1.09 s | 5.49 s | no threads |
-| 1290 files inside Node.js | 1.10 s | 4.48 s | 12.29 s |
+| 1290 files, 1 thread | 0.63 s | 3.53 s | 13.13 s |
+| 1290 files, 16 threads | 0.10 s | 0.51 s | no threads |
+| 3 maps, 73 MB, 1 thread | 1.46 s | 9.80 s | 37.17 s |
+| 3 maps, 73 MB, 16 threads | 0.90 s | 5.47 s | no threads |
+| 1290 files inside Node.js | 0.94 s | 4.30 s | 12.02 s |
 | Loading the library in Node.js and the first file | 17 ms | 38 ms | not measured |
 | One icon, from start to end of the command | 1.3 ms | 5.0 ms | 180 ms |
 
 "Inside Node.js" compares the WebAssembly packages of fleam and oxvg with SVGO as a library. oxvg also has a native package for Node.js, which is not measured here.
+
+The rows for loading the library and for one icon are from fleam 0.1.1. Later changes made no difference there that could be told from the noise.
 
 oxvg's time for one icon changes a lot from run to run. With `-t 1` it stays between 5 and 8 ms.
 
@@ -24,19 +26,19 @@ Peak resident memory of the command:
 
 | Work | fleam | oxvg | SVGO |
 | --- | ---: | ---: | ---: |
-| 1290 files, 1 thread | 27 MB | 82 MB | 575 MB |
-| 1290 files, 16 threads | 141 MB | 400 MB | no threads |
-| 3 maps, 1 thread | 205 MB | 1072 MB | 2857 MB |
-| 3 maps, 16 threads | 266 MB | 1347 MB | no threads |
-| One icon | 3.6 MB | 14.6 MB | 96 MB |
+| 1290 files, 1 thread | 27 MB | 83 MB | 629 MB |
+| 1290 files, 16 threads | 138 MB | 418 MB | no threads |
+| 3 maps, 1 thread | 205 MB | 1073 MB | 2883 MB |
+| 3 maps, 16 threads | 272 MB | 1347 MB | no threads |
+| One icon | 3.5 MB | 14.5 MB | 95 MB |
 
 ## Size of the program
 
 | | fleam | oxvg | SVGO |
 | --- | ---: | ---: | ---: |
-| Command | 1.40 MB | 34.66 MB | needs Node.js |
-| Command, gzip | 0.71 MB | 10.17 MB | |
-| WebAssembly | 0.79 MB | 8.84 MB | none |
+| Command | 1.33 MB | 34.66 MB | needs Node.js |
+| Command, gzip | 0.68 MB | 10.17 MB | |
+| WebAssembly | 0.78 MB | 8.84 MB | none |
 | WebAssembly, gzip | 0.30 MB | 2.11 MB | |
 
 oxvg does more: it has plugins outside the default preset, a linter and other tools. Part of its size is that.

@@ -54,7 +54,13 @@ pub fn Config.standard() -> Config {
 /// Reads options out of a plugin's parameters, naming the plugin when one is wrong.
 priv struct Params { plugin: str, list: Vec<Member> }
 
-priv fn wrong<T>(p: Params, key: str, want: str) -> T fails { ConfigError } { refuse("${p.plugin}: `$key` must be $want", NO_PLACE)? }
+priv fn wrong<T>(p: Params, key: str, want: str) -> T fails { ConfigError } { fail wrong_value(p, key, want) }
+
+/// Apart from `wrong` so that the text is put together once, not once per type.
+@cold
+priv fn wrong_value(p: Params, key: str, want: str) -> ConfigError {
+    ConfigError { message: "${p.plugin}: `$key` must be $want", at: NO_PLACE }
+}
 
 priv fn on(p: Params, key: str, missing: bool) -> bool {
     if member_at(p.list, key) is .Some(k) { p.list[k].value.truthy() } else { missing }
