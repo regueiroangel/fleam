@@ -1,7 +1,7 @@
 // Everything the Node.js and browser entry points share: turning a configuration into text the
 // WebAssembly module reads, calling it, and shaping errors as SVGO does.
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 
 const PRESET_DEFAULT = new Set(
   'removeDoctype removeXMLProcInst removeComments removeDeprecatedAttrs removeMetadata removeEditorsNSData cleanupAttrs mergeStyles inlineStyles minifyStyles cleanupIds removeUselessDefs cleanupNumericValues convertColors removeUnknownsAndDefaults removeNonInheritableGroupAttrs removeUselessStrokeAndFill cleanupEnableBackground removeHiddenElems removeEmptyText convertShapeToPath convertEllipseToCircle moveElemsAttrsToGroup moveGroupAttrsToElems collapseGroups convertPathData convertTransform removeEmptyAttrs removeEmptyContainers mergePaths removeUnusedNS sortAttrs sortDefsChildren removeDesc'.split(

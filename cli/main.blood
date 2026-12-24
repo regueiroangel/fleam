@@ -1,7 +1,7 @@
 /// The `fleam` command.
 namespace fleam.cli
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 
 /// `folder` is set when the job stands for a file found in one.
 struct Job { from: str, to: str }

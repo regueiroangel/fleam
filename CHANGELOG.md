@@ -4,6 +4,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-24
+
+### Changed
+
+- Lowered peak memory by 18%–76% (4.2× less RAM on large maps: 856 MB → 205 MB) by shrinking `PathItem` to 64 bytes, compacting `PathCache`, streaming `mergePaths` output directly to bytes with a flat point arena and 2-level AABB hierarchy, writing `d` updates in place, and releasing oversized per-worker scratch buffers after very large files.
+- Improved speed across single-icon (3.72 ms → 1.33 ms), corpus (0.80 s → 0.70 s single-threaded), large maps (2.17 s → 1.70 s), and Node.js WebAssembly (1.22 s → 1.10 s) through O(1) `make_arcs` order skipping, fused path number rounding/formatting, O(1) CSS attribute bitmasks, faster `minifyStyles`/`convertTransform`, SIMD byte scanning in parsing, `cleanupAttrs`, and `stringify`, and reusable Wasm buffers with an empty-config fast path in the JS glue.
+- Shrunk the WebAssembly module by 18% raw (956 KB → 786 KB) and 10% gzipped (334 KB → 301 KB) via compacted generated tables and `--opt s` for WebAssembly.
+
+## [0.1.0] - 2026-12-23
+
 First version, 0.1.0.
 
 ### Added
