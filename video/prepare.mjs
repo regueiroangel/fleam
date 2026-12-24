@@ -58,27 +58,54 @@ const svgo = optimize(before, { path: here('public/flower.svg') }).data;
 fs.writeFileSync(here('public/svgo.svg'), svgo);
 if (svgo !== after) throw new Error('fleam and SVGO differ: the film says they do not');
 
-// Which letters stay: the longest common subsequence of the start of both files.
-const [a, b] = [before.replace(/\s+/g, ' ').slice(0, 7200), after.slice(0, 5200)];
-const w = b.length + 1;
-const best = new Uint16Array((a.length + 1) * w);
-for (let i = a.length - 1; i >= 0; i--)
-  for (let j = b.length - 1; j >= 0; j--)
-    best[i * w + j] =
-      a[i] === b[j]
-        ? best[(i + 1) * w + j + 1] + 1
-        : Math.max(best[(i + 1) * w + j], best[i * w + j + 1]);
-let [stays, i, j] = ['', 0, 0];
-while (i < a.length) {
-  if (j < b.length && a[i] === b[j]) [stays, i, j] = [stays + '1', i + 1, j + 1];
-  else if (j >= b.length || best[(i + 1) * w + j] >= best[i * w + j + 1])
-    [stays, i] = [stays + '0', i + 1];
-  else j++;
-}
+// Which letters stay: the longest common subsequence of both files, found in halves (Hirschberg) to keep the memory small.
+const a = Buffer.from(before.replace(/\s+/g, ' '));
+const b = Buffer.from(after);
+const stays = new Uint8Array(a.length);
+/** The length of the best match of a[from..to] with each start of b[low..high], or with each end of it. */
+const row = (from, to, low, high, back) => {
+  const n = high - low;
+  const best = new Uint16Array(n + 1);
+  for (let i = 0; i < to - from; i++) {
+    const c = a[back ? to - 1 - i : from + i];
+    let corner = 0;
+    for (let j = 1; j <= n; j++) {
+      const above = best[j];
+      best[j] =
+        c === b[back ? high - j : low + j - 1]
+          ? corner + 1
+          : above > best[j - 1]
+            ? above
+            : best[j - 1];
+      corner = above;
+    }
+  }
+  return best;
+};
+const match = (from, to, low, high) => {
+  if (from === to || low === high) return;
+  if (to - from === 1) {
+    if (b.subarray(low, high).includes(a[from])) stays[from] = 1;
+    return;
+  }
+  const middle = (from + to) >> 1;
+  const head = row(from, middle, low, high, false);
+  const tail = row(middle, to, low, high, true);
+  let cut = 0;
+  for (let j = 0; j <= high - low; j++)
+    if (head[j] + tail[high - low - j] > head[cut] + tail[high - low - cut]) cut = j;
+  match(from, middle, low, low + cut);
+  match(middle, to, low + cut, high);
+};
+// It takes half a minute, so it is only done for a new flower.
+const known = fs.existsSync(here('src/letters.json'))
+  ? JSON.parse(fs.readFileSync(here('src/letters.json'), 'utf8'))
+  : {};
+if (known.text === a.toString() && known.after === after.length) process.exit();
+match(0, a.length, 0, b.length);
+const go = stays.filter((s) => !s).length;
 fs.writeFileSync(
   here('src/letters.json'),
-  `${JSON.stringify({ before: before.length, after: after.length, text: a, stays })}\n`,
+  `${JSON.stringify({ before: before.length, after: after.length, text: a.toString(), stays: stays.join('') })}\n`,
 );
-console.log(
-  `${before.length} -> ${after.length} bytes, ${[...stays].filter((c) => c === '0').length} of ${a.length} letters go`,
-);
+console.log(`${before.length} -> ${after.length} bytes, ${go} of ${a.length} letters go`);

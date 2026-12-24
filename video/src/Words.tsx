@@ -1,93 +1,70 @@
-import type { CSSProperties, ReactNode } from 'react';
-import { expoIn, expoOut, SANS, tween, useTime } from './theme';
+import type { CSSProperties } from 'react';
+import { useCurrentFrame, useVideoConfig } from 'remotion';
+import { BONE, expoOut, SANS, tween } from './theme';
 
-type Piece = string | { text: string; color: string };
-
-/** A line of words. Each comes up from behind its own edge, a moment after the one before. */
-export const Words = ({
+/** One line of words in the middle of the screen, in the time of the film. Each word comes into focus just after the one before. */
+export const Line = ({
   of,
   at,
   until = 1e9,
-  size,
-  weight = 700,
-  width = 100,
-  color,
+  y = 540,
+  size = 92,
+  weight = 520,
+  color = BONE,
+  stagger = 0.06,
   style,
-  by = 'word',
-  stagger = 0.055,
 }: {
-  of: Piece | Piece[];
+  of: string;
   at: number;
   until?: number;
-  size: number;
+  y?: number;
+  size?: number;
   weight?: number;
-  width?: number;
-  color: string;
-  style?: CSSProperties;
-  by?: 'word' | 'letter';
+  color?: string;
   stagger?: number;
+  style?: CSSProperties;
 }) => {
-  const t = useTime();
-  if (t < at || t > until + 0.3) return null;
-  const parts = (Array.isArray(of) ? of : [of]).flatMap((p) => {
-    const { text, color: own } = typeof p === 'string' ? { text: p, color } : p;
-    return (by === 'word' ? text.split(/(?<= )/) : [...text]).map((s) => ({ s, own }));
-  });
+  const t = useCurrentFrame() / useVideoConfig().fps;
+  if (t < at || t >= until) return null;
+  const drift = (t - at) * 0.006;
   return (
     <div
       style={{
         position: 'absolute',
+        left: 0,
+        right: 0,
+        top: y,
+        height: 0,
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'center',
         fontFamily: SANS,
         fontSize: size,
-        fontVariationSettings: `"wght" ${weight}, "wdth" ${width}`,
-        letterSpacing: '-0.025em',
-        lineHeight: 1,
+        fontVariationSettings: `"wght" ${weight}, "wdth" 100`,
+        letterSpacing: '-0.03em',
         whiteSpace: 'pre',
+        color,
+        textShadow: '0 0 40px #000a, 0 2px 14px #0008',
+        transform: `scale(${1 + drift})`,
         ...style,
       }}
     >
-      {parts.map(({ s, own }, i) => {
-        const y =
-          tween(t, at + i * stagger, at + i * stagger + 0.6, 108, 0, expoOut) -
-          tween(t, until + i * 0.015, until + i * 0.015 + 0.22, 0, 112, expoIn);
+      {of.split(/(?<= )/).map((word, i) => {
+        const p = tween(t, at + i * stagger, at + i * stagger + 0.42, 0, 1, expoOut);
         return (
           <span
             key={i}
             style={{
+              opacity: Math.min(1, p * 1.6),
+              filter: p < 0.995 ? `blur(${(1 - p) * 14}px)` : undefined,
+              transform: `translateX(${(1 - p) * 34}px)`,
               display: 'inline-block',
-              overflow: 'hidden',
-              padding: '0.12em 0.04em 0.22em',
-              margin: '-0.12em -0.04em -0.22em',
             }}
           >
-            <span
-              style={{
-                display: 'inline-block',
-                color: own,
-                transform: `translateY(${y * 1.2}%) rotate(${y * 0.05}deg)`,
-                transformOrigin: '0 100%',
-              }}
-            >
-              {s}
-            </span>
+            {word}
           </span>
         );
       })}
     </div>
   );
 };
-
-export const Center = ({ y, children }: { y: number; children: ReactNode }) => (
-  <div
-    style={{
-      position: 'absolute',
-      left: 0,
-      right: 0,
-      top: y,
-      display: 'flex',
-      justifyContent: 'center',
-    }}
-  >
-    {children}
-  </div>
-);

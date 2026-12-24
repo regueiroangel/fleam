@@ -11,6 +11,6 @@ export const Root = () => (
     width={1920}
     height={1080}
     fps={FPS}
-    durationInFrames={timeline.length * FPS}
+    durationInFrames={Math.round(timeline.length * FPS)}
   />
 );
