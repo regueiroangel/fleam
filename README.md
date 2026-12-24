@@ -19,6 +19,10 @@ fleam makes SVG files smaller. It is a port of SVGO's default preset to [Blood](
   <img src="assets/benchmark-light.svg" alt="Time to optimize 1290 SVG files on one thread: fleam 0.63 seconds, oxvg 3.53 seconds, SVGO 13.13 seconds" width="700">
 </picture>
 
+[![A red paper flower, from the fleam film](video/poster.jpg)](video/fleam.mp4)
+
+[Watch the film](video/fleam.mp4) (29 s, with sound).
+
 - **Same result.** The text matches SVGO's byte for byte on all 1293 files of the test corpus.
 - **Fast.** 21 times faster than SVGO on one thread, 130 times on sixteen. A single icon takes under 2 milliseconds.
 - **Small.** The command is a 1.3 MB file that does not need Node.js; the WebAssembly module is 0.30 MB gzipped.

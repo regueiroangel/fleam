@@ -9,3 +9,5 @@ bench/results.json
 .blood
 *.md
 dist
+video/data/
+video/sound/cues.json
