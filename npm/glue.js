@@ -118,6 +118,9 @@ const warn = (config) => {
   }
 };
 
+/** Buffers bigger than this are freed after the call so the instance stays light. */
+const REUSE_LIMIT = 1024 * 1024;
+
 /**
  * Makes `optimize()` out of a compiled module.
  *
@@ -128,6 +131,26 @@ export const bind = (module, eol) => {
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   let wasm;
+  let inPtr = 0;
+  let inCap = 0;
+  let outPtr = 0;
+  let outCap = 0;
+  let cfgPtr = 0;
+  let cfgCap = 0;
+  let cfgLen = 0;
+  let lastConfig = '';
+
+  const reset = () => {
+    wasm = undefined;
+    inPtr = 0;
+    inCap = 0;
+    outPtr = 0;
+    outCap = 0;
+    cfgPtr = 0;
+    cfgCap = 0;
+    cfgLen = 0;
+    lastConfig = '';
+  };
 
   const start = () => {
     wasm = new WebAssembly.Instance(module, {}).exports;
@@ -139,57 +162,143 @@ export const bind = (module, eol) => {
       start();
     }
     const size = input.length * 3 + 16;
-    const from = wasm.blood_alloc(size, 16) >>> 0;
-    const { written } = encoder.encodeInto(input, new Uint8Array(wasm.memory.buffer, from, size));
-    const configBytes = encoder.encode(config);
-    const configSize = configBytes.length + 16;
-    const configAt = wasm.blood_alloc(configSize, 16) >>> 0;
-    new Uint8Array(wasm.memory.buffer, configAt, configSize).set(configBytes);
+    let from = inPtr;
+    let fromSize = inCap;
+    const reuseIn = size <= REUSE_LIMIT;
+    if (reuseIn) {
+      if (size > inCap) {
+        if (inPtr !== 0) {
+          wasm.blood_free(inPtr, inCap);
+        }
+        inCap = Math.max(size, 65536);
+        inPtr = wasm.blood_alloc(inCap, 16) >>> 0;
+      }
+      from = inPtr;
+      fromSize = inCap;
+    } else {
+      from = wasm.blood_alloc(size, 16) >>> 0;
+      fromSize = size;
+    }
+    const { written } = encoder.encodeInto(
+      input,
+      new Uint8Array(wasm.memory.buffer, from, fromSize),
+    );
+
+    let configAt = 0;
+    let configLen = 0;
+    let tempConfig = 0;
+    let tempConfigSize = 0;
+    if (config.length > 0) {
+      if (config === lastConfig && cfgPtr !== 0) {
+        configAt = cfgPtr;
+        configLen = cfgLen;
+      } else {
+        const configBytes = encoder.encode(config);
+        const need = configBytes.length + 16;
+        if (need <= REUSE_LIMIT) {
+          if (need > cfgCap) {
+            if (cfgPtr !== 0) {
+              wasm.blood_free(cfgPtr, cfgCap);
+            }
+            cfgCap = Math.max(need, 1024);
+            cfgPtr = wasm.blood_alloc(cfgCap, 16) >>> 0;
+          }
+          new Uint8Array(wasm.memory.buffer, cfgPtr, configBytes.length).set(configBytes);
+          cfgLen = configBytes.length;
+          lastConfig = config;
+          configAt = cfgPtr;
+          configLen = cfgLen;
+        } else {
+          tempConfig = wasm.blood_alloc(need, 16) >>> 0;
+          tempConfigSize = need;
+          new Uint8Array(wasm.memory.buffer, tempConfig, configBytes.length).set(configBytes);
+          configAt = tempConfig;
+          configLen = configBytes.length;
+        }
+      }
+    }
+
     let room = written + 1024;
     for (;;) {
-      const to = wasm.blood_alloc(room, 16) >>> 0;
+      const reuseOut = room <= REUSE_LIMIT;
+      let to;
+      let toSize;
+      if (reuseOut) {
+        if (room > outCap) {
+          if (outPtr !== 0) {
+            wasm.blood_free(outPtr, outCap);
+          }
+          outCap = Math.max(room, 65536);
+          outPtr = wasm.blood_alloc(outCap, 16) >>> 0;
+        }
+        to = outPtr;
+        toSize = outCap;
+      } else {
+        to = wasm.blood_alloc(room, 16) >>> 0;
+        toSize = room;
+      }
       const answer = BigInt.asUintN(
         64,
-        BigInt(wasm.fleam_optimize(from, written, configAt, configBytes.length, to, room)),
+        BigInt(wasm.fleam_optimize(from, written, configAt, configLen, to, toSize)),
       );
       const length = Number(answer & (CONFIG_ERROR - 1n));
-      const fits = length <= room;
+      const fits = length <= toSize;
       const text = fits ? decoder.decode(new Uint8Array(wasm.memory.buffer, to, length)) : '';
-      wasm.blood_free(to, room);
+      if (!reuseOut) {
+        wasm.blood_free(to, toSize);
+      }
       if (!fits) {
         room = length;
         continue;
       }
-      wasm.blood_free(configAt, configSize);
-      wasm.blood_free(from, size);
+      if (tempConfig !== 0) {
+        wasm.blood_free(tempConfig, tempConfigSize);
+      }
+      if (!reuseIn) {
+        wasm.blood_free(from, fromSize);
+      }
       if (wasm.memory.buffer.byteLength > LARGE_MEMORY) {
-        wasm = undefined;
+        reset();
       }
       return { text, answer };
     }
   };
 
   const optimize = (input, config) => {
-    if (config == null) {
-      config = {};
+    let path;
+    let literal = '';
+    if (config != null) {
+      if (typeof config !== 'object') {
+        throw Error('Config should be an object');
+      }
+      const { plugins, multipass, floatPrecision, js2svg, datauri } = config;
+      path = config.path;
+      if (
+        plugins !== undefined ||
+        multipass !== undefined ||
+        floatPrecision !== undefined ||
+        js2svg !== undefined ||
+        datauri !== undefined
+      ) {
+        warn(config);
+        literal = toLiteral(
+          { plugins, multipass, floatPrecision, js2svg: { eol, ...js2svg }, datauri },
+          'config',
+          [],
+        );
+      } else if (eol !== 'lf') {
+        literal = `{"js2svg":{"eol":"${eol}"}}`;
+      }
+    } else if (eol !== 'lf') {
+      literal = `{"js2svg":{"eol":"${eol}"}}`;
     }
-    if (typeof config !== 'object') {
-      throw Error('Config should be an object');
-    }
-    const { path, plugins, multipass, floatPrecision, js2svg, datauri } = config;
-    warn(config);
-    const literal = toLiteral(
-      { plugins, multipass, floatPrecision, js2svg: { eol, ...js2svg }, datauri },
-      'config',
-      [],
-    );
     const source = String(input);
     let result;
     try {
       result = call(source, literal);
     } catch (error) {
       // The instance may be left halfway through anything.
-      wasm = undefined;
+      reset();
       throw Error(`fleam failed on ${path || '<input>'}: ${error.message}`, { cause: error });
     }
     if (result.answer & PARSE_ERROR) {

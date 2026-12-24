@@ -315,5 +315,10 @@ fn work(jobs: [Job], c: fleam.Config, quiet: bool, next: std.sync.Atomic<u64>, f
         }
         if good { good = one(mut w, src, from, jobs[k].to, c, quiet) }
         if !good { let _ = failed.fetch_add(1, .Relaxed) }
+        // Release oversized scratch buffers after an unusually large file so idle threads stay light.
+        if src.cap() > 1_048_576 || w.doc.buf.cap() > 2_097_152 {
+            w = fleam.Worker.new()
+            src = std.bytes.Bytes.new()
+        }
     }
 }

@@ -110,7 +110,26 @@ priv fn one_pass(mut w: Worker, src: [u8], c: Config) fails { ParseError } {
     w.cache.clear()
     w.path.curves.clear()
     parse_svg(mut w.doc, src)?
-    for p in c.plugins { run_plugin(mut w, p) }
+    let np = c.plugins.len()
+    for pi in 0..np {
+        let p = c.plugins[pi]
+        if p is .ConvertPathData(_) || p is .MergePaths(_) {
+            let mode: u8 = 0
+            for pj in pi + 1..np {
+                match c.plugins[pj] {
+                    .ConvertPathData(_) => {
+                        mode = 2
+                        break
+                    }
+                    .MergePaths(_) => { if mode < 1 { mode = 1 } }
+                    _ => {}
+                }
+            }
+            w.cache.keep_mode = mode
+        }
+        run_plugin(mut w, p)
+    }
+    w.cache.keep_mode = 2
     w.out.clear()
     stringify(w.doc, c.js2svg, mut w.out)
 }

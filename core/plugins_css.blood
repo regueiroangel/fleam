@@ -412,13 +412,13 @@ priv fn matches_until(d: Doc, c: Css, last: u32, i: u32) -> bool {
 pub struct InlineStyles {
     pub only_matched_once: bool = true
     pub remove_matched_selectors: bool = true
-    /// Media queries whose rules may be inlined; the empty one stands for no query at all.
-    pub use_mqs: Vec<str>
-    /// Pseudo-classes and elements a selector may have, and loses.
-    pub use_pseudos: Vec<str>
+    /// Media queries whose rules may be inlined; `None` means `["", "screen"]`.
+    pub use_mqs: Option<Vec<str>>
+    /// Pseudo-classes and elements a selector may have, and loses; `None` means `[""]`.
+    pub use_pseudos: Option<Vec<str>>
 }
 
-pub fn InlineStyles.new() -> InlineStyles { InlineStyles { use_mqs: ["", "screen"], use_pseudos: [""] } }
+pub fn InlineStyles.new() -> InlineStyles { InlineStyles { use_mqs: .None, use_pseudos: .None } }
 
 @derive(Copy)
 struct InlineSheet { style: u32, sheet: u32 }
@@ -432,9 +432,20 @@ struct Inliner {
     matched: Vec<u32>
 }
 
-priv fn holds(list: Vec<str>, s: [u8]) -> bool {
-    for t in list { if std.bytes.eq(t, s) { return true } }
-    false
+priv fn holds_mq(list: Option<Vec<str>>, s: [u8]) -> bool {
+    if list is .Some(l) {
+        for t in l { if std.bytes.eq(t, s) { return true } }
+        return false
+    }
+    s.len() == 0 || std.bytes.eq(s, b"screen")
+}
+
+priv fn holds_pseudo(list: Option<Vec<str>>, s: [u8]) -> bool {
+    if list is .Some(l) {
+        for t in l { if std.bytes.eq(t, s) { return true } }
+        return false
+    }
+    s.len() == 0
 }
 
 /// Notes the selectors of the rules under `list` whose media query may be inlined.
@@ -454,7 +465,7 @@ priv fn collect_selectors(mut t: CssTools, mut w: Inliner, list: u32, allowed: b
                 t.o.clear()
                 t.o.text.push_bytes(name)
             }
-            let ok = holds(o.use_mqs, t.o.text)
+            let ok = holds_mq(o.use_mqs, t.o.text)
             collect_selectors(mut t, mut w, n.b, ok, o)
         } else if n.kind == .Rule {
             if allowed && t.c.node(n.a).kind == .SelectorList {
@@ -488,7 +499,7 @@ priv fn strip_pseudos(mut t: CssTools, s: u32, o: InlineStyles) {
         }
         k = n.next
     }
-    if odd.len() > 0 && holds(o.use_pseudos, t.o.text) { for p in odd { t.c.remove(p) } }
+    if odd.len() > 0 && holds_pseudo(o.use_pseudos, t.o.text) { for p in odd { t.c.remove(p) } }
 }
 
 /// The `[name]` tests among the parts of the selectors.
@@ -651,7 +662,7 @@ pub fn inline_styles(mut d: Doc, o: InlineStyles, mut t: CssTools) {
             }
             let sheet = t.c.parse_sheet(css)
             w.sheets.push(InlineSheet { style: i, sheet })
-            collect_selectors(mut t, mut w, sheet, holds(o.use_mqs, b""), o)
+            collect_selectors(mut t, mut w, sheet, holds_mq(o.use_mqs, b""), o)
         }
         i = next_in_tree(d, i, 0)
     }

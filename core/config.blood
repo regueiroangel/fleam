@@ -13,10 +13,42 @@ pub fn Config.new() -> Config { Config { plugins: [], js2svg: Js2Svg {}, multipa
 
 /// SVGO's defaults: `preset-default` alone.
 pub fn Config.standard() -> Config {
-    let c = Config.new()
-    let none: Vec<Member> = []
-    add_preset(mut c, none) ?? ()
-    c
+    let plugins: Vec<Plugin> = Vec.with_capacity(34)
+    plugins.push(.RemoveDoctype)
+    plugins.push(.RemoveXmlProcInst)
+    plugins.push(.RemoveComments { keep_legal: true, keep: [] })
+    plugins.push(.RemoveDeprecatedAttrs { remove_unsafe: false })
+    plugins.push(.RemoveMetadata)
+    plugins.push(.RemoveEditorsNsData { extra: "" })
+    plugins.push(.CleanupAttrs(CleanupAttrs {}))
+    plugins.push(.MergeStyles)
+    plugins.push(.InlineStyles(InlineStyles.new()))
+    plugins.push(.MinifyStyles(MinifyStyles.new()))
+    plugins.push(.CleanupIds(CleanupIds {}))
+    plugins.push(.RemoveUselessDefs)
+    plugins.push(.CleanupNumericValues(CleanupNumericValues {}))
+    plugins.push(.ConvertColors(ConvertColors {}))
+    plugins.push(.RemoveUnknownsAndDefaults(RemoveUnknownsAndDefaults {}))
+    plugins.push(.RemoveNonInheritableGroupAttrs)
+    plugins.push(.RemoveUselessStrokeAndFill(RemoveUselessStrokeAndFill {}))
+    plugins.push(.CleanupEnableBackground)
+    plugins.push(.RemoveHiddenElems(RemoveHiddenElems {}))
+    plugins.push(.RemoveEmptyText(RemoveEmptyText {}))
+    plugins.push(.ConvertShapeToPath(ConvertShapeToPath {}))
+    plugins.push(.ConvertEllipseToCircle)
+    plugins.push(.MoveElemsAttrsToGroup)
+    plugins.push(.MoveGroupAttrsToElems)
+    plugins.push(.CollapseGroups)
+    plugins.push(.ConvertPathData(ConvertPathData {}))
+    plugins.push(.ConvertTransform(ConvertTransform {}))
+    plugins.push(.RemoveEmptyAttrs)
+    plugins.push(.RemoveEmptyContainers)
+    plugins.push(.MergePaths(MergePaths {}))
+    plugins.push(.RemoveUnusedNs)
+    plugins.push(.SortAttrs(SortAttrs.new()))
+    plugins.push(.SortDefsChildren)
+    plugins.push(.RemoveDesc { remove_any: false })
+    Config { plugins, js2svg: Js2Svg {}, multipass: false, datauri: .Off, warnings: [] }
 }
 
 /// Reads options out of a plugin's parameters, naming the plugin when one is wrong.
@@ -200,7 +232,11 @@ priv fn build_plugin(p: Params) -> Plugin fails { ConfigError } {
         }
         "cleanupAttrs" => .CleanupAttrs(CleanupAttrs { newlines: on(p, "newlines", true), trim: on(p, "trim", true), spaces: on(p, "spaces", true) })
         "mergeStyles" => .MergeStyles
-        "inlineStyles" => .InlineStyles(InlineStyles { only_matched_once: on(p, "onlyMatchedOnce", true), remove_matched_selectors: on(p, "removeMatchedSelectors", true), use_mqs: texts(p, "useMqs", ["", "screen"])?, use_pseudos: texts(p, "usePseudos", [""])? })
+        "inlineStyles" => {
+            let use_mqs: Option<Vec<str>> = if member_at(p.list, "useMqs") is .Some(_) { .Some(texts(p, "useMqs", [])?) } else { .None }
+            let use_pseudos: Option<Vec<str>> = if member_at(p.list, "usePseudos") is .Some(_) { .Some(texts(p, "usePseudos", [])?) } else { .None }
+            .InlineStyles(InlineStyles { only_matched_once: on(p, "onlyMatchedOnce", true), remove_matched_selectors: on(p, "removeMatchedSelectors", true), use_mqs, use_pseudos })
+        }
         "minifyStyles" => styles_plugin(p)
         "cleanupIds" => .CleanupIds(CleanupIds { remove: on(p, "remove", true), minify: on(p, "minify", true), preserve: texts(p, "preserve", [])?, preserve_prefixes: texts(p, "preservePrefixes", [])?, force: on(p, "force", false) })
         "removeUselessDefs" => .RemoveUselessDefs
@@ -247,7 +283,7 @@ priv fn build_plugin(p: Params) -> Plugin fails { ConfigError } {
         "removeUnusedNS" => .RemoveUnusedNs
         "sortAttrs" => {
             let o = SortAttrs.new()
-            o.order = texts(p, "order", o.order)?
+            if member_at(p.list, "order") is .Some(_) { o.order = .Some(texts(p, "order", [])?) }
             if member_at(p.list, "xmlnsOrder") is .Some(k) {
                 o.xmlns_front = false
                 if p.list[k].value is .Text(t) { o.xmlns_front = t == "front" }

@@ -199,12 +199,7 @@ priv fn read_reference(mut r: Reader, src: [u8], at: u64, quote: u8, mut out: st
 
 /// The offset of the first `<` or `&` at or after `from`, or the length.
 @inline
-priv fn find_markup(src: [u8], from: u64) -> u64 {
-    let i = from
-    let n = src.len()
-    while i < n && src[i] != '<' && src[i] != '&' { i += 1 }
-    i
-}
+priv fn find_markup(src: [u8], from: u64) -> u64 { std.bytes.find_byte2(src, from, src.len(), '<', '&') }
 
 /// Emits the pending text node under `cur`, trimmed outside text elements.
 priv fn flush_text(mut d: Doc, mut pending: std.bytes.Bytes, cur: u32, src: [u8], from: u64, to: u64, owned: bool) {
@@ -391,7 +386,7 @@ priv fn read_document(mut d: Doc, mut r: Reader, src: [u8]) fails { ParseError, 
             let tag = Span { off: start.to_u32(), len: (i - start).to_u32() }
             let name = d.names.intern(src[start..i])
             let el = d.append(cur, .Element, name, Span { off: 0, len: 0 })
-            let colon = std.bytes.find_byte(src, start, i, ':') < i
+            let colon = name >= NAME_COUNT && std.bytes.find_byte(src, start, i, ':') < i
             let last = NIL
             if i < n && !is_ws(src[i]) && src[i] != '>' && src[i] != '/' { bad<()>("Invalid character in tag name", i + 1)? }
             let closed = false
@@ -426,7 +421,7 @@ priv fn read_document(mut d: Doc, mut r: Reader, src: [u8]) fails { ParseError, 
                 if q != '"' && q != '\'' { bad<()>("Unquoted attribute value", i + 1)? }
                 i += 1
                 let vs = i
-                while i < n && src[i] != q && src[i] != '&' { i += 1 }
+                i = std.bytes.find_byte2(src, i, n, q, '&')
                 let sp = Span { off: vs.to_u32(), len: (i - vs).to_u32() }
                 if i < n && src[i] == '&' {
                     value.clear()
@@ -435,8 +430,7 @@ priv fn read_document(mut d: Doc, mut r: Reader, src: [u8]) fails { ParseError, 
                         if src[i] == '&' {
                             i = read_reference(mut r, src, i, q, mut value)?
                         } else {
-                            let e = i
-                            while e < n && src[e] != q && src[e] != '&' { e += 1 }
+                            let e = std.bytes.find_byte2(src, i, n, q, '&')
                             value.push_bytes(src[i..e])
                             i = e
                         }
@@ -449,7 +443,9 @@ priv fn read_document(mut d: Doc, mut r: Reader, src: [u8]) fails { ParseError, 
                     bad<()>(if name_start(src[i]) { "No whitespace between attributes" } else { "Invalid attribute name" }, i + 1)?
                 }
                 let an = d.names.intern(src[as_..ae])
-                if std.bytes.find_byte(src, as_, ae, ':') < ae { colon = true }
+                if !colon && (an >= NAME_COUNT || (an >= N_XLINK_ACTUATE && an <= N_XMLNS_XLINK && an != N_XML && an != N_XMLNS)) {
+                    if std.bytes.find_byte(src, as_, ae, ':') < ae { colon = true }
+                }
                 // A repeated attribute keeps its first place and takes the last value.
                 let prior = d.find_attr(el, an)
                 if prior != NIL {
@@ -557,10 +553,10 @@ pub fn parse_svg(mut d: Doc, src: [u8]) fails { ParseError } {
     loop {
         d.reset()
         let text: [u8] = if rounds == 0 { src } else { grown.view_of() }
-        d.buf.reserve(text.len() + text.len() / 2 + 64)
+        d.buf.reserve(text.len() + text.len() / 8 + 64)
         d.buf.push_bytes(text)
-        d.nodes.reserve(text.len() / 96)
-        d.attrs.reserve(text.len() / 48)
+        d.nodes.reserve(if text.len() > 262144 { text.len() / 512 } else { text.len() / 96 })
+        d.attrs.reserve(if text.len() > 262144 { text.len() / 256 } else { text.len() / 48 })
         let r = Reader { entities: [], bindings: [], entity_count: 0 }
         let again: Option<Expand> = try {
             read_document(mut d, mut r, text)?

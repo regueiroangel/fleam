@@ -16,12 +16,12 @@ fleam makes SVG files smaller. It is a port of SVGO's default preset to [Blood](
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/benchmark-dark.svg">
-  <img src="assets/benchmark-light.svg" alt="Time to optimize 1290 SVG files on one thread: fleam 0.80 seconds, oxvg 3.39 seconds, SVGO 12.77 seconds" width="700">
+  <img src="assets/benchmark-light.svg" alt="Time to optimize 1290 SVG files on one thread: fleam 0.70 seconds, oxvg 3.44 seconds, SVGO 15.09 seconds" width="700">
 </picture>
 
 - **Same result.** The text matches SVGO's byte for byte on all 1293 files of the test corpus.
-- **Fast.** 16 times faster than SVGO on one thread, 108 times on sixteen. A single icon takes under 4 milliseconds.
-- **Small.** The command is a 1.4 MB file that does not need Node.js.
+- **Fast.** 21 times faster than SVGO on one thread, 139 times on sixteen. A single icon takes under 2 milliseconds.
+- **Small.** The command is a 1.4 MB file that does not need Node.js; the WebAssembly module is 0.30 MB gzipped.
 - **Familiar.** It takes SVGO's options and reads `svgo.config.js`, without running it.
 
 [Install](#install) · [Command](#command) · [Library](#library) · [Should you use it?](#should-you-use-it) · [Documentation](#documentation)
@@ -168,12 +168,12 @@ svgo.config.js:1:29: `process`, which is not a constant this file defines above:
 
 | | fleam | oxvg 0.0.11 | SVGO |
 | --- | ---: | ---: | ---: |
-| 1290 files, 1 thread | **0.80 s** | 3.39 s | 12.77 s |
-| 1290 files, 16 threads | **0.12 s** | 0.50 s | no threads |
-| Inside Node.js, 1290 files | **1.21 s** | 4.24 s | 11.85 s |
-| Peak memory, 1290 files, 1 thread | **33 MB** | 83 MB | 552 MB |
+| 1290 files, 1 thread | **0.70 s** | 3.44 s | 15.09 s |
+| 1290 files, 16 threads | **0.11 s** | 0.52 s | no threads |
+| Inside Node.js, 1290 files | **1.10 s** | 4.48 s | 12.29 s |
+| Peak memory, 1290 files, 1 thread | **27 MB** | 82 MB | 575 MB |
 | Program | **1.4 MB** | 34.7 MB | needs Node.js |
-| WebAssembly, gzip | **0.33 MB** | 2.11 MB | none |
+| WebAssembly, gzip | **0.30 MB** | 2.11 MB | none |
 | Output, 1290 files (63.7 MB before) | 25.80 MB | **25.59 MB** | 25.80 MB |
 | Files that look different after | **218** | 353 | **218** |
 

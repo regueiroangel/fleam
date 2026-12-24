@@ -94,54 +94,40 @@ pub struct CleanupAttrs {
 
 pub fn cleanup_attrs(mut d: Doc, o: CleanupAttrs, mut out: std.bytes.Bytes) {
     let tmp = std.bytes.Bytes.new()
+    // Bytes < 32, 0xc2, or 0xe1..=0xef (control chars and UTF-8 whitespace starters, excluding plain space).
+    let ctrl_set = std.bytes.ByteSet.from_bitmap([0x0000_0000_ffff_ffffu64, 0u64, 0u64, 0x0000_fffe_0000_0004u64])
+    // Same set plus plain space (32), used only when `tidy_text` actually runs.
+    let ws_set = std.bytes.ByteSet.from_bitmap([0x0000_0001_ffff_ffffu64, 0u64, 0u64, 0x0000_fffe_0000_0004u64])
     for i in 1u32..d.nodes.len().to_u32() {
         if d.node(i).kind != .Element { continue }
         let a = d.node(i).attr
         while a != NIL {
             let k = a.to_u64()
             a = d.attrs[k].next
-            if !needs_cleanup(d.text(d.attrs[k].value)) { continue }
+            let old = d.attrs[k].value
+            if !needs_cleanup(d.text(old), ctrl_set) { continue }
             out.clear()
-            tidy_text(d.text(d.attrs[k].value), o, mut tmp, mut out)
-            if !std.bytes.eq(out, d.text(d.attrs[k].value)) { d.attrs[k].value = d.add_text(out) }
+            tidy_text(d.text(old), o, ws_set, mut tmp, mut out)
+            if !std.bytes.eq(out, d.text(old)) { d.attrs[k].value = d.add_text(out) }
         }
     }
 }
 
-priv fn needs_cleanup(s: [u8]) -> bool {
+priv fn needs_cleanup(s: [u8], ctrl_set: std.bytes.ByteSet) -> bool {
     let n = s.len()
     if n == 0 { return false }
     if s[0] <= 32 || s[0] >= 0x80 || s[n - 1] <= 32 || s[n - 1] >= 0x80 {
         if js_space_at(s, 0) > 0 || s[n - 1] <= 32 || s[n - 1] >= 0x80 { return true }
     }
-    let prev = false
-    let i: u64 = 0
-    while i < n {
-        let c = s[i]
-        if c > 32 && c < 0xc2 {
-            prev = false
-            i += 1
-            continue
-        }
-        if c == 32 {
-            if prev { return true }
-            prev = true
-            i += 1
-            continue
-        }
-        if c < 32 || c == 0xc2 || (c >= 0xe1 && c <= 0xef) { return true }
-        prev = false
-        i += 1
-    }
-    false
+    if ctrl_set.find_first(s, 0) is .Some(_) { return true }
+    n >= 2 && std.bytes.find(s, 0, n, b"  ") < n
 }
 
-priv fn tidy_text(s: [u8], o: CleanupAttrs, mut a: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+priv fn tidy_text(s: [u8], o: CleanupAttrs, ws_set: std.bytes.ByteSet, mut a: std.bytes.Bytes, mut out: std.bytes.Bytes) {
     let t = s
     if o.newlines {
         let n = s.len()
-        let first_nl: u64 = 0
-        while first_nl < n && s[first_nl] != '\n' && s[first_nl] != '\r' { first_nl += 1 }
+        let first_nl = std.bytes.find_byte2(s, 0, n, '\n', '\r')
         if first_nl < n {
             a.clear()
             // A line break between two visible characters becomes a space, any other one goes away.
@@ -151,13 +137,9 @@ priv fn tidy_text(s: [u8], o: CleanupAttrs, mut a: std.bytes.Bytes, mut out: std
             let used_to: u64 = 0
             while i < n {
                 let c = s[i]
-                if c != '\n' && c != '\r' {
-                    i += 1
-                    continue
-                }
                 let brk: u64 = if c == '\n' { 1 } else if i + 1 < n && s[i + 1] == '\n' { 2 } else { 0 }
                 if brk == 0 {
-                    i += 1
+                    i = std.bytes.find_byte2(s, i + 1, n, '\n', '\r')
                     continue
                 }
                 if i > from { a.push_bytes(s[from..i]) }
@@ -166,8 +148,8 @@ priv fn tidy_text(s: [u8], o: CleanupAttrs, mut a: std.bytes.Bytes, mut out: std
                     a.push_byte(' ')
                     used_to = e + 1
                 }
-                i = e
                 from = e
+                i = std.bytes.find_byte2(s, e, n, '\n', '\r')
             }
             if from < n { a.push_bytes(s[from..n]) }
             t = a
@@ -181,12 +163,9 @@ priv fn tidy_text(s: [u8], o: CleanupAttrs, mut a: std.bytes.Bytes, mut out: std
     let n = t.len()
     let i: u64 = 0
     let from: u64 = 0
-    while i < n {
-        let c = t[i]
-        if c > 32 && c < 0x80 {
-            i += 1
-            continue
-        }
+    loop {
+        let .Some(at) = ws_set.find_first(t, i) else { break }
+        i = at
         let k = js_space_at(t, i)
         if k == 0 {
             i += 1
@@ -463,31 +442,41 @@ priv fn compare_defs(d: Doc, a: u32, b: u32, count: [(u32, u32)]) -> Ordering {
 }
 
 pub struct SortAttrs {
-    pub order: Vec<str>
+    pub order: Option<Vec<str>>
     pub xmlns_front: bool
 }
 
 pub fn SortAttrs.new() -> SortAttrs {
-    SortAttrs { order: ["id", "width", "height", "x", "x1", "x2", "y", "y1", "y2", "cx", "cy", "r", "fill", "stroke", "marker", "d", "points"], xmlns_front: true }
+    SortAttrs { order: .None, xmlns_front: true }
 }
+
+const DEFAULT_ATTR_ORDER: [str; 17] = ["id", "width", "height", "x", "x1", "x2", "y", "y1", "y2", "cx", "cy", "r", "fill", "stroke", "marker", "d", "points"]
 
 @derive(Copy)
 struct AttrRank { group: u32, place: u32, attr: u32 }
 
 pub fn sort_attrs(mut d: Doc, o: SortAttrs) {
     let ranks: Vec<AttrRank> = []
-    // Ranks of the generated names, worked out on first use.
-    let known: Vec<u32> = Vec.filled(NAME_COUNT.to_u64(), NIL)
+    let standard = o.order is .None && o.xmlns_front
+    // Ranks of the generated names, worked out on first use when options are custom.
+    let known: Vec<u32> = if standard { [] } else { Vec.filled(NAME_COUNT.to_u64(), NIL) }
     for i in 1u32..d.nodes.len().to_u32() {
         if d.node(i).kind != .Element { continue }
         ranks.clear()
         let a = d.node(i).attr
         while a != NIL {
             let name = d.attrs[a.to_u64()].name
-            let r = if name < NAME_COUNT { known[name.to_u64()] } else { NIL }
-            if r == NIL {
-                r = attr_rank(d.names.text_of(name), o)
-                if name < NAME_COUNT { known[name.to_u64()] = r }
+            let r: u32 = if standard && name < NAME_COUNT {
+                let code = DEFAULT_ATTR_RANK[name.to_u64()].to_u32()
+                let place = code & 31
+                ((code >> 5) << 16) | (if place == 31 { 0xffffu32 } else { place })
+            } else {
+                let c = if name < NAME_COUNT { known[name.to_u64()] } else { NIL }
+                if c == NIL {
+                    c = attr_rank(d.names.text_of(name), o)
+                    if name < NAME_COUNT { known[name.to_u64()] = c }
+                }
+                c
             }
             ranks.push(AttrRank { group: r >> 16, place: r & 0xffff, attr: a })
             a = d.attrs[a.to_u64()].next
@@ -519,10 +508,17 @@ priv fn attr_rank(name: [u8], o: SortAttrs) -> u32 {
     }
     let part = name[..index_of(name, '-')]
     let place: u32 = 0xffff
-    for k in 0..o.order.len() { if std.bytes.eq(o.order[k], part) {
-        place = k.to_u32()
-        break
-    } }
+    if o.order is .Some(order) {
+        for k in 0..order.len() { if std.bytes.eq(order[k], part) {
+            place = k.to_u32()
+            break
+        } }
+    } else {
+        for k in 0u64..17 { if std.bytes.eq(DEFAULT_ATTR_ORDER[k], part) {
+            place = k.to_u32()
+            break
+        } }
+    }
     (ns << 16) | place
 }
 

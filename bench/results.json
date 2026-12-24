@@ -2,52 +2,52 @@
   "plugins": "preset",
   "time": {
     "corpus, 1 threads": {
-      "fleam": 799.9,
-      "oxvg": 3387,
-      "svgo": 12770
+      "fleam": 698.5,
+      "oxvg": 3441,
+      "svgo": 15090
     },
     "corpus, 16 threads": {
-      "fleam": 118.1,
-      "oxvg": 499.9
+      "fleam": 108.6,
+      "oxvg": 519.7
     },
     "maps, 1 threads": {
-      "fleam": 2166,
-      "oxvg": 9676,
-      "svgo": 36940
+      "fleam": 1702,
+      "oxvg": 9794,
+      "svgo": 36660
     },
     "maps, 16 threads": {
-      "fleam": 1455,
-      "oxvg": 5418
+      "fleam": 1094,
+      "oxvg": 5493
     },
     "one icon": {
-      "fleam": 3.723,
-      "oxvg": 18.81,
-      "svgo": 164.7
+      "fleam": 1.329,
+      "oxvg": 4.983,
+      "svgo": 179.8
     }
   },
   "memory": {
     "corpus, 1 threads": {
-      "fleam": 32.76,
-      "oxvg": 82.61,
-      "svgo": 552
+      "fleam": 26.69,
+      "oxvg": 82.41,
+      "svgo": 574.7
     },
     "corpus, 16 threads": {
-      "fleam": 184,
-      "oxvg": 393.9
+      "fleam": 140.7,
+      "oxvg": 400.3
     },
     "maps, 1 threads": {
-      "fleam": 855.7,
+      "fleam": 204.9,
       "oxvg": 1072,
-      "svgo": 2877
+      "svgo": 2857
     },
     "maps, 16 threads": {
-      "fleam": 814.5,
-      "oxvg": 1346
+      "fleam": 265.8,
+      "oxvg": 1347
     },
     "one icon": {
-      "fleam": 3.609,
-      "oxvg": 14.78,
-      "svgo": 95.43
+      "fleam": 3.645,
+      "oxvg": 14.56,
+      "svgo": 95.52
     }
   },
   "output": {
@@ -66,16 +66,16 @@
   },
   "size": {
     "fleam command": {
-      "raw": 1389952,
-      "gzip": 692868
+      "raw": 1395168,
+      "gzip": 710495
     },
     "oxvg command": {
       "raw": 34661104,
       "gzip": 10171017
     },
     "fleam WebAssembly": {
-      "raw": 956166,
-      "gzip": 334096
+      "raw": 786024,
+      "gzip": 301421
     },
     "oxvg WebAssembly": {
       "raw": 8844168,

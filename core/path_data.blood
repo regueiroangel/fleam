@@ -10,15 +10,12 @@ pub struct PathItem {
     /// Index of the curve an arc came from, or `NIL`.
     pub curve: u32
     pub args: [f64; 7]
-    /// Absolute position before and after the command.
-    pub base: [f64; 2]
-    pub coords: [f64; 2]
 }
 
 const ZERO7: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 @inline
-pub fn PathItem.of(cmd: u8, n: u8, args: [f64; 7]) -> PathItem { PathItem { cmd, n, curve: NIL, args, base: [0.0, 0.0], coords: [0.0, 0.0] } }
+pub fn PathItem.of(cmd: u8, n: u8, args: [f64; 7]) -> PathItem { PathItem { cmd, n, curve: NIL, args } }
 
 /// How many arguments a command takes; 255 for a byte that is not a command.
 @inline
@@ -53,6 +50,8 @@ pub fn path_arity(c: u8) -> u8 {
 pub fn parse_path(s: [u8], mut out: Vec<PathItem>, most: u64) {
     out.clear()
     let n = s.len()
+    let est = n / 16
+    if est > 0 { out.reserve(if est < most { est } else { most }) }
     let i: u64 = 0
     let cmd: u8 = 0
     let want: u8 = 0
@@ -130,12 +129,17 @@ pub fn num_len(x: f64, strip: bool, mut scratch: std.bytes.Bytes) -> u64 {
     let a = x.abs()
     let sign: u64 = if x < 0.0 { 1 } else { 0 }
     if a < 1e6 {
-        let k = a * 1e3
-        let t = k.trunc()
-        if t / 1e3 == a || (t + 1.0) / 1e3 == a {
-            let v = (if t / 1e3 == a { t } else { t + 1.0 }).to_u32()
+        let whole_f = a.trunc()
+        if whole_f == a {
+            let w = whole_f.to_u32()
+            let digits: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else { 1 }
+            return sign + digits
+        }
+        let t = (a * 1e3 + 0.5).floor()
+        if t / 1e3 == a {
+            let v = t.to_u32()
             let w = v / 1000
-            let f = v % 1000
+            let f = v - w * 1000
             let whole: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else if w > 0 || f == 0 || !strip { 1 } else { 0 }
             let frac: u64 = if f == 0 { 0 } else if f % 10 != 0 { 4 } else if f % 100 != 0 { 3 } else { 2 }
             return sign + whole + frac
@@ -163,6 +167,71 @@ pub fn args_len(args: [f64], st: NumberStyle, mut scratch: std.bytes.Bytes) -> u
     total
 }
 
+@cold
+priv fn push_path_arg_slow(mut out: std.bytes.Bytes, raw: f64, precision: i64, p: u32, k: u64, arc: bool, prev_frac: bool) -> bool {
+    let x = if precision < 0 { raw } else { to_fixed(raw, p) }
+    let tight = k == 0 || x < 0.0 || (arc && (k % 7 == 4 || k % 7 == 5)) || (prev_frac && x > 0.0 && x < 1.0 && x >= 1e-6)
+    if !tight { out.push_byte(' ') }
+    push_num(mut out, x, true)
+    is_fraction(x)
+}
+
+priv fn push_path_arg(mut out: std.bytes.Bytes, raw: f64, precision: i64, p: u32, k: u64, arc: bool, prev_frac: bool) -> bool {
+    if precision == 3 && raw.abs() < 1e6 {
+        let s = js_round(raw * 1e3)
+        let neg = s < 0.0
+        let n = (if neg { -s } else { s }).to_u32()
+        let w = n / 1000
+        let f = n - w * 1000
+        let tight = k == 0 || neg || (arc && (k % 7 == 4 || k % 7 == 5)) || (prev_frac && !neg && w == 0 && f != 0)
+        let buf: [u8; 17] = [0; 17]
+        let pos: u64 = 13
+        let end: u64 = 13
+        if f != 0 {
+            let d1 = f / 100
+            let r1 = f - d1 * 100
+            buf[13] = '.'
+            buf[14] = d1.to_u8() + '0'
+            end = 15
+            if r1 != 0 {
+                let d2 = r1 / 10
+                let d3 = r1 - d2 * 10
+                buf[15] = d2.to_u8() + '0'
+                end = 16
+                if d3 != 0 {
+                    buf[16] = d3.to_u8() + '0'
+                    end = 17
+                }
+            }
+        }
+        if w != 0 || f == 0 {
+            if w == 0 {
+                pos -= 1
+                buf[pos] = '0'
+            } else {
+                let v = w
+                while v != 0 {
+                    let q = v / 10
+                    pos -= 1
+                    buf[pos] = (v - q * 10).to_u8() + '0'
+                    v = q
+                }
+            }
+        }
+        if neg {
+            pos -= 1
+            buf[pos] = '-'
+        }
+        if !tight {
+            pos -= 1
+            buf[pos] = ' '
+        }
+        out.push_bytes(buf[pos..end])
+        return f != 0
+    }
+    push_path_arg_slow(mut out, raw, precision, p, k, arc, prev_frac)
+}
+
 /// Writes `items` in the shortest layout, joining repeated commands. `precision` rounds each number
 /// unless it is negative.
 pub fn push_path(mut out: std.bytes.Bytes, items: [PathItem], order: [u32], precision: i64, no_space_after_flags: bool) {
@@ -170,7 +239,7 @@ pub fn push_path(mut out: std.bytes.Bytes, items: [PathItem], order: [u32], prec
     let cur: u8 = 0
     let p: u32 = if precision < 0 { 0 } else { precision.to_u32() }
     let k: u64 = 0
-    let prev = 0.0
+    let prev_frac = false
     for o in 0..order.len() {
         let it: PathItem = items[order[o].to_u64()]
         let c = it.cmd
@@ -186,14 +255,49 @@ pub fn push_path(mut out: std.bytes.Bytes, items: [PathItem], order: [u32], prec
         }
         let arc = no_space_after_flags && (cur == 'a' || cur == 'A')
         for j in 0..it.n.to_u64() {
-            let x = if precision < 0 { it.args[j] } else { to_fixed(it.args[j], p) }
-            let tight = k == 0 || x < 0.0 || (arc && (k % 7 == 4 || k % 7 == 5)) || (is_fraction(prev) && x > 0.0 && x < 1.0 && x >= 1e-6)
-            if !tight { out.push_byte(' ') }
-            push_num(mut out, x, true)
-            prev = x
+            prev_frac = push_path_arg(mut out, it.args[j], precision, p, k, arc, prev_frac)
             k += 1
         }
     }
+}
+
+/// Where a path segment sits in the combined `d` attribute.
+@derive(Copy, Eq)
+pub enum PathSegment { Start, Continue }
+
+/// Writes `items` in order as a standalone path (`.Start`) or a segment appended after a previous
+/// path (`.Continue`, when `items[0].cmd == 'M'`). Returns `(ends_with_move, byte_offset_of_last_cmd)`.
+pub fn push_path_segment(mut out: std.bytes.Bytes, items: [PathItem], precision: i64, no_space_after_flags: bool, pos: PathSegment) -> (bool, u64) {
+    let len = items.len()
+    if len == 0 { return (false, out.len()) }
+    let is_start = pos == .Start
+    let cur: u8 = 0
+    let p: u32 = if precision < 0 { 0 } else { precision.to_u32() }
+    let k: u64 = 0
+    let prev_frac = false
+    let last_off = out.len()
+    for o in 0..len {
+        let it: PathItem = items[o]
+        let c = it.cmd
+        let joins = o > 0 && ((cur == c && c != 'M' && c != 'm') || (cur == 'M' && c == 'L') || (cur == 'm' && c == 'l'))
+        if !joins {
+            if o + 1 == len { last_off = out.len() }
+            cur = c
+            if is_start && o == 0 && len > 1 {
+                let second = items[1].cmd
+                if second == 'L' { cur = 'M' } else if second == 'l' { cur = 'm' }
+            }
+            out.push_byte(cur)
+            k = 0
+        }
+        let arc = no_space_after_flags && (cur == 'a' || cur == 'A')
+        for j in 0..it.n.to_u64() {
+            prev_frac = push_path_arg(mut out, it.args[j], precision, p, k, arc, prev_frac)
+            k += 1
+        }
+    }
+    let last_cmd = items[len - 1].cmd;
+    (last_cmd == 'm' || last_cmd == 'M', last_off)
 }
 
 /// No limit for `parse_path`.

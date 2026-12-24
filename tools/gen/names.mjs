@@ -117,7 +117,7 @@ const fnv = (s) => {
   for (const b of Buffer.from(s)) h = Math.imul(h ^ b, 0x01000193) >>> 0;
   return h;
 };
-const SIZE = 2048;
+const SIZE = 1024;
 const table = new Array(SIZE).fill(0);
 list.forEach((n, i) => {
   let p = (fnv(n) ^ (fnv(n) >>> 15)) & (SIZE - 1);
@@ -137,13 +137,40 @@ namespace fleam
 pub const NAME_COUNT: u32 = ${list.length}
 pub const NAME_TABLE_MASK: u32 = ${SIZE - 1}
 pub const NAME_TEXT: [u8; ${offs.at(-1)}] = b"${list.join('')}"
-pub const NAME_OFFS: [u32; ${offs.length}] = ${arr(offs)}
+pub const NAME_OFFS: [u16; ${offs.length}] = ${arr(offs)}
 pub const NAME_TABLE: [u16; ${SIZE}] = ${arr(table)}
 pub const NAME_FLAGS: [u32; ${list.length}] = ${arr(
   list.map((n) => names.get(n)),
   12,
 )}
 `;
+const defaultOrder = [
+  'id',
+  'width',
+  'height',
+  'x',
+  'x1',
+  'x2',
+  'y',
+  'y1',
+  'y2',
+  'cx',
+  'cy',
+  'r',
+  'fill',
+  'stroke',
+  'marker',
+  'd',
+  'points',
+];
+const attrRanks = list.map((name) => {
+  const ns = name === 'xmlns' ? 0 : name.startsWith('xmlns:') ? 1 : name.includes(':') ? 2 : 3;
+  const dash = name.indexOf('-');
+  const part = dash >= 0 ? name.slice(0, dash) : name;
+  const idx = defaultOrder.indexOf(part);
+  return (ns << 5) | (idx >= 0 ? idx : 31);
+});
+s += `pub const DEFAULT_ATTR_RANK: [u8; ${list.length}] = ${arr(attrRanks, 24)}\n`;
 for (const [k, v] of Object.entries(flags)) s += `pub const ${k}: u32 = ${v}\n`;
 list.forEach((n, i) => {
   s += `pub const ${ident(n)}: u32 = ${i}\n`;
@@ -191,7 +218,7 @@ for (const e of elemNames) {
       defText += v;
     }
     defName.push(id(k));
-    defVal.push(at * 256 + v.length);
+    defVal.push(at * 64 + v.length);
   }
   defOffs.push(defName.length);
 }
@@ -215,10 +242,10 @@ tab(
   flat((e) => deprecated(e, 'unsafe')),
   W,
 );
-tab('DEFAULT_OFFS', 'u32', defOffs);
-tab('DEFAULT_NAME', 'u32', defName);
-s += `/// Offset in DEFAULT_TEXT times 256, plus the length.\n`;
-tab('DEFAULT_VALUE', 'u32', defVal);
+tab('DEFAULT_OFFS', 'u16', defOffs);
+tab('DEFAULT_NAME', 'u16', defName);
+s += `/// Offset in DEFAULT_TEXT times 64, plus the length.\n`;
+tab('DEFAULT_VALUE', 'u16', defVal);
 s += `pub const DEFAULT_TEXT: [u8; ${defText.length}] = b${JSON.stringify(defText)}\n`;
 const pairs = (n, o) => {
   const ks = Object.keys(o).sort(),
@@ -233,13 +260,14 @@ const pairs = (n, o) => {
   s += `/// Sorted keys, each followed by its value.\npub const ${n}_TEXT: [u8; ${t.length}] = b${JSON.stringify(t)}\n`;
   tab(n + '_OFFS', 'u16', off);
 };
-pairs('COLOR_NAMES', c.colorsNames);
 pairs('COLOR_SHORT', c.colorsShortNames);
 s += `pub const EDITOR_NAMESPACES: str = ${JSON.stringify([...c.editorNamespaces].join(' '))}\n`;
 const pc = c.pseudoClasses;
 s += `pub const PRESERVED_PSEUDOS: str = ${JSON.stringify([...pc.functional, ...pc.treeStructural].join(' '))}\n`;
 // csso's colour tables, and the properties whose css-tree grammar takes a colour or a length.
-const cssoLib = new URL('../../bench/node/node_modules/csso/', import.meta.url);
+const cssoLib = fs.existsSync(new URL('../../bench/node_modules/csso/', import.meta.url))
+  ? new URL('../../bench/node_modules/csso/', import.meta.url)
+  : new URL('../../bench/node/node_modules/csso/', import.meta.url);
 const colorSource = fs.readFileSync(new URL('lib/replace/color.js', cssoLib), 'utf8');
 const cssoTable = (name) =>
   new Function(`return ${new RegExp(`const ${name} = (\\{[^}]*\\})`).exec(colorSource)[1]}`)();

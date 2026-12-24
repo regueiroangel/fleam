@@ -102,14 +102,15 @@ pub fn cleanup_numeric_values(mut d: Doc, o: CleanupNumericValues, mut out: std.
         if n.kind != .Element || n.parent == NIL { continue }
         let a = n.attr
         while a != NIL {
-            let r = d.attrs[a.to_u64()]
+            let k = a.to_u64()
+            let r = d.attrs[k]
             a = r.next
             if r.name == N_VIEWBOX {
                 out.clear()
                 round_list(d.text(r.value), p, mut out)
                 if !std.bytes.eq(out, d.text(r.value)) {
                     let v = d.add_text(out)
-                    set_value(mut d, i, r.name, v)
+                    d.attrs[k].value = v
                     r.value = v
                 }
             }
@@ -125,9 +126,9 @@ pub fn cleanup_numeric_values(mut d: Doc, o: CleanupNumericValues, mut out: std.
             let num = js_to_fixed(v, p)
             let px = unit == .Px
             if o.convert_to_px {
-                let k = if unit is .Absolute(k) { k } else if px { 1.0 } else { 0.0 }
-                if k != 0.0 {
-                    let q = js_to_fixed(k * v, p)
+                let factor = if unit is .Absolute(f) { f } else if px { 1.0 } else { 0.0 }
+                if factor != 0.0 {
+                    let q = js_to_fixed(factor * v, p)
                     out.clear()
                     push_num(mut out, q, false)
                     if out.len() < text.len() {
@@ -143,16 +144,10 @@ pub fn cleanup_numeric_values(mut d: Doc, o: CleanupNumericValues, mut out: std.
             } else {
                 out.push_bytes(text[end..])
             }
-            if !std.bytes.eq(out, d.text(r.value)) {
-                let v = d.add_text(out)
-                set_value(mut d, i, r.name, v)
-            }
+            if !std.bytes.eq(out, d.text(r.value)) { d.attrs[k].value = d.add_text(out) }
         }
     }
 }
-
-@inline
-priv fn set_value(mut d: Doc, i: u32, name: u32, v: Span) { d.set_attr(i, name, v) }
 
 /// Rounds a `viewBox` list, separating its items with one space.
 priv fn round_list(s: [u8], p: u32, mut out: std.bytes.Bytes) {

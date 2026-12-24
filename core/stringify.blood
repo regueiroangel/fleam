@@ -23,34 +23,30 @@ struct Writer {
     indent: str
     /// The outermost open text element, where layout is off.
     context: u32
+    esc_attr: std.bytes.ByteSet
+    esc_text: std.bytes.ByteSet
 }
 
 /// Copies `s`, writing `&`, `<`, `>`, `"` (and `'` in text) as entities.
-priv fn push_escaped(mut out: std.bytes.Bytes, s: [u8], apos: bool) {
+priv fn push_escaped(mut out: std.bytes.Bytes, s: [u8], esc: std.bytes.ByteSet) {
     let from: u64 = 0
     let n = s.len()
-    let i: u64 = 0
-    while i < n {
-        let c = s[i]
-        if c > '>' || (c != '&' && c != '<' && c != '>' && c != '"' && !(apos && c == '\'')) {
-            i += 1
-            continue
-        }
-        out.push_bytes(s[from..i])
-        out.push_str(match c {
+    loop {
+        let .Some(i) = esc.find_first(s, from) else { break }
+        if i > from { out.push_bytes(s[from..i]) }
+        out.push_str(match s[i] {
             '&' => "&amp;"
             '<' => "&lt;"
             '>' => "&gt;"
             '"' => "&quot;"
             _ => "&apos;"
         })
-        i += 1
-        from = i
+        from = i + 1
     }
-    out.push_bytes(s[from..n])
+    if from < n { out.push_bytes(s[from..n]) }
 }
 
-priv fn push_attrs(d: Doc, i: u32, mut out: std.bytes.Bytes) {
+priv fn push_attrs(d: Doc, i: u32, esc: std.bytes.ByteSet, mut out: std.bytes.Bytes) {
     let a = d.node(i).attr
     while a != NIL {
         let r = d.attrs[a.to_u64()]
@@ -58,7 +54,7 @@ priv fn push_attrs(d: Doc, i: u32, mut out: std.bytes.Bytes) {
         out.push_bytes(d.names.text_of(r.name))
         out.push_byte('=')
         out.push_byte('"')
-        push_escaped(mut out, d.text(r.value), false)
+        push_escaped(mut out, d.text(r.value), esc)
         out.push_byte('"')
         a = r.next
     }
@@ -79,7 +75,7 @@ priv fn push_children(d: Doc, parent: u32, mut w: Writer, level: u32, mut out: s
             .Element => push_element(d, i, mut w, level, mut out)
             .Text => {
                 push_indent(w, level, mut out)
-                push_escaped(mut out, d.text(n.text), true)
+                push_escaped(mut out, d.text(n.text), w.esc_text)
                 if w.context == NIL { out.push_str(w.eol) }
             }
             .Doctype => {
@@ -120,7 +116,7 @@ priv fn push_element(d: Doc, i: u32, mut w: Writer, level: u32, mut out: std.byt
     push_indent(w, level, mut out)
     out.push_byte('<')
     out.push_bytes(d.names.text_of(n.name))
-    push_attrs(d, i, mut out)
+    push_attrs(d, i, w.esc_attr, mut out)
     if n.first == NIL {
         if w.short {
             out.push_str("/>")
@@ -160,7 +156,12 @@ pub fn stringify(d: Doc, o: Js2Svg, mut out: std.bytes.Bytes) {
     } else {
         for _ in 0..o.indent.to_u64() { indent.push(" ") }
     }
-    let w = Writer { pretty: o.pretty, short: o.use_short_tags, eol: if o.pretty { eol.clone() } else { "" }, indent, context: NIL }
+    out.reserve(d.buf.len() / 2 + 256)
+    let w = Writer {
+        pretty: o.pretty, short: o.use_short_tags, eol: if o.pretty { eol.clone() } else { "" }, indent, context: NIL
+        esc_attr: std.bytes.ByteSet.of(b"&<>\"")
+        esc_text: std.bytes.ByteSet.of(b"&<>\"'")
+    }
     push_children(d, 0, mut w, 1, mut out)
     if o.final_newline && out.len() > start && out.byte(out.len() - 1) != '\n' { out.push_str(eol) }
 }

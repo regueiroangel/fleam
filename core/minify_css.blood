@@ -24,6 +24,7 @@ pub struct CssMinifier {
     pub o: CssOut
     ids: Names
     scratch: std.bytes.Bytes
+    rest: Restructure
     /// Per chunk: may `@import` still come?
     imports_ok: bool
     /// Set when a rule holds something csso would lose or choke on.
@@ -32,7 +33,11 @@ pub struct CssMinifier {
 }
 
 pub fn CssMinifier.new() -> CssMinifier {
-    CssMinifier { c: Css.new(false), o: CssOut.new(false), ids: Names.new(), scratch: std.bytes.Bytes.new(), imports_ok: true, foreign: false, unique: 0 }
+    CssMinifier {
+        c: Css.new(false), o: CssOut.new(false), ids: Names.lazy(), scratch: std.bytes.Bytes.new()
+        rest: Restructure.new()
+        imports_ok: true, foreign: false, unique: 0
+    }
 }
 
 /// The nodes around the one being visited.
@@ -336,7 +341,10 @@ priv fn ends_with_ignore_case(s: [u8], lower: [u8]) -> bool { s.len() >= lower.l
 /// May a colour stand where `at` is, in the value of a declaration?
 priv fn takes_color(mut m: CssMinifier, at: Around) -> bool {
     let dec = m.c.node(at.declaration)
-    if !property_in(mut m, at.declaration, CSS_COLOR_PROPERTIES) || defeats_lexer(m.c, dec.a) { return false }
+    let raw = m.c.text(dec.text)
+    let is_color_prop = std.bytes.eq(raw, b"fill") || std.bytes.eq(raw, b"stroke") || std.bytes.eq(raw, b"color")
+    if !is_color_prop && !property_in(mut m, at.declaration, CSS_COLOR_PROPERTIES) { return false }
+    if defeats_lexer(m.c, dec.a) { return false }
     if at.function != NIL {
         let f = m.c.name(at.function)
         if !(ends_with_ignore_case(f, b"gradient") || eq_ignore_case(f, b"drop-shadow") || eq_ignore_case(f, b"from") || eq_ignore_case(f, b"to") || eq_ignore_case(f, b"color-stop")) { return false }
@@ -1678,8 +1686,22 @@ priv fn extract_rule(mut m: CssMinifier, i: u32) {
     m.c.end_walk()
 }
 
+priv fn Restructure.new() -> Restructure {
+    Restructure { shorts: Map.new(), sides: [], changes: [], last: Map.new(), seen: Map.new(), prints: Map.new() }
+}
+
+priv fn Restructure.clear(mut r: Restructure) {
+    r.shorts.clear()
+    r.sides.clear()
+    r.changes.clear()
+    r.last.clear()
+    r.seen.clear()
+    r.prints.clear()
+}
+
 priv fn restructure(mut m: CssMinifier, root: u32, o: MinifyOptions) {
-    let r = Restructure { shorts: Map.new(), sides: [], changes: [], last: Map.new(), seen: Map.new(), prints: Map.new() }
+    let r = std.mem.replace(mut m.rest, Restructure.new())
+    r.clear()
     gather_at_rules(mut m, root, o.force_media_merge)
     join_media(mut m, root)
     each_rule(mut m, mut r, root, .Join)
@@ -1689,6 +1711,7 @@ priv fn restructure(mut m: CssMinifier, root: u32, o: MinifyOptions) {
     each_rule(mut m, mut r, root, .Overrides)
     each_rule(mut m, mut r, root, .Merge)
     each_rule(mut m, mut r, root, .Extract)
+    m.rest = move r
 }
 
 // ---- entry points ------------------------------------------------------------------------------
@@ -1788,7 +1811,27 @@ pub fn minify_style(mut m: CssMinifier, css: [u8], o: MinifyOptions, d: Doc) -> 
     m.c.append(m.c.node(rule).a, s)
     m.c.nodes[rule.to_u64()].b = list
     m.c.append(input, rule)
-    let _ = compress(mut m, input, o, d, CssUsage { tags: .None, ids: .None, classes: .None })
+    let usage = CssUsage { tags: .None, ids: .None, classes: .None }
+    clean(mut m, input, NOWHERE, false, d, usage)
+    if m.foreign { return false }
+    shorten(mut m, input, NOWHERE)
+    if o.restructure {
+        let first = m.c.node(list).first
+        if first != NIL {
+            if m.c.node(first).next == NIL && m.c.node(first).kind == .Declaration && four_sided(m.c.name(first)) is .None {
+                // Single non-shorthand declaration: nothing to merge or override.
+            } else {
+                prepare_rules(mut m, input)
+                if m.foreign { return false }
+                let r = std.mem.replace(mut m.rest, Restructure.new())
+                r.clear()
+                collect_shorthands(mut m, mut r, rule)
+                write_shorthands(mut m, r)
+                drop_overridden(mut m, mut r, rule)
+                m.rest = move r
+            }
+        }
+    }
     if m.foreign { return false }
     write_css(m.c, mut m.o, list)
     true

@@ -173,9 +173,18 @@ pub fn multiply_all(ts: [Transform]) -> [f64; 6] {
 priv fn smart_round(x: f64, p: i64) -> f64 {
     if p < 1 { return js_round(x) }
     let q = p.to_u32()
-    if to_fixed(x, q) == x { return x }
+    if x.trunc() == x && x.abs() < 1e12 { return x }
+    let m = pow10(q)
+    let xm = x * m
+    let fm = js_round(xm)
+    if fm / m == x { return x }
+    if xm.abs() < 1e12 {
+        let low = pow10(q - 1)
+        let fl = js_round(x * low)
+        if (10.0 * fl - xm).abs() > 1.05 { return js_to_fixed(x, q) }
+    }
     let rounded = js_to_fixed(x, q - 1)
-    let tolerance = js_to_fixed(1.0 / pow10(q), q)
+    let tolerance = js_to_fixed(1.0 / m, q)
     if js_to_fixed((rounded - x).abs(), q + 1) >= tolerance { js_to_fixed(x, q) } else { rounded }
 }
 
@@ -360,7 +369,7 @@ priv fn merge_steps(rounded: [Transform], raw: [Transform]) -> Vec<Transform> {
 }
 
 /// The shortest list of steps for a matrix; the matrix itself when it has none.
-priv fn matrix_steps(t: Transform, r: TransformRounding, mut scratch: std.bytes.Bytes) -> Vec<Transform> {
+priv fn matrix_steps(t: Transform, r: TransformRounding, mut scratch: std.bytes.Bytes) -> (Vec<Transform>, u64) {
     let best: Vec<Transform> = []
     let best_len: u64 = 0
     let m = to_matrix(t)
@@ -383,22 +392,32 @@ priv fn matrix_steps(t: Transform, r: TransformRounding, mut scratch: std.bytes.
             best = steps
         }
     }
-    if best.len() == 0 { best.push(t) }
-    best
+    if best.len() == 0 {
+        best.push(t)
+        scratch.clear()
+        push_transforms(mut scratch, mut best, r)
+        best_len = scratch.len()
+    };
+    (best, best_len)
+}
+
+priv fn push_one_transform(mut out: std.bytes.Bytes, mut t: Transform, r: TransformRounding) {
+    round_transform(mut t, r)
+    out.push_str(kind_name(t.kind))
+    out.push_byte('(')
+    push_args(mut out, t.data[..t.n.to_u64()], r.style)
+    out.push_byte(')')
 }
 
 priv fn to_shorts(mut ts: Vec<Transform>, o: ConvertTransform, r: TransformRounding, mut scratch: std.bytes.Bytes) {
     let i: u64 = 0
     while i < ts.len() {
         if o.matrix_to_transform && ts[i].kind == .Matrix {
-            let steps = matrix_steps(ts[i], r, mut scratch)
+            let (steps, steps_len) = matrix_steps(ts[i], r, mut scratch)
+            let own = ts[i]
             scratch.clear()
-            push_transforms(mut scratch, mut steps, r)
-            let steps_len = scratch.len()
-            let own: Vec<Transform> = [ts[i]]
-            scratch.clear()
-            push_transforms(mut scratch, mut own, r)
-            ts[i] = own[0]
+            push_one_transform(mut scratch, mut own, r)
+            ts[i] = own
             if steps_len <= scratch.len() {
                 let rest: Vec<Transform> = []
                 for k in i + 1..ts.len() { rest.push(ts[k]) }
@@ -444,11 +463,18 @@ priv fn is_useless(t: Transform) -> bool {
 pub fn convert_transforms(mut d: Doc, o: ConvertTransform, mut scratch: std.bytes.Bytes) {
     let ts: Vec<Transform> = []
     for i in 1u32..d.nodes.len().to_u32() {
-        if d.node(i).kind != .Element { continue }
-        for name in [N_TRANSFORM, N_GRADIENTTRANSFORM, N_PATTERNTRANSFORM] {
-            let a = d.find_attr(i, name)
-            if a == NIL { continue }
-            parse_transforms(d.text(d.attrs[a.to_u64()].value), mut ts)
+        let n = d.node(i)
+        if n.kind != .Element || n.attr == NIL { continue }
+        let a = n.attr
+        while a != NIL {
+            let rec = d.attrs[a.to_u64()]
+            let next = rec.next
+            let name = rec.name
+            if name != N_TRANSFORM && name != N_GRADIENTTRANSFORM && name != N_PATTERNTRANSFORM {
+                a = next
+                continue
+            }
+            parse_transforms(d.text(rec.value), mut ts)
             let r = define_precision(ts, o, mut scratch)
             if o.collapse_into_one && ts.len() > 1 {
                 let m = multiply_all(ts)
@@ -470,31 +496,71 @@ pub fn convert_transforms(mut d: Doc, o: ConvertTransform, mut scratch: std.byte
             }
             if ts.len() == 0 {
                 d.remove_attr(i, name)
+                a = next
                 continue
             }
             scratch.clear()
             push_transforms(mut scratch, mut ts, r)
-            if !std.bytes.eq(scratch, d.text(d.attrs[a.to_u64()].value)) { d.attrs[a.to_u64()].value = d.add_text(scratch) }
+            if !std.bytes.eq(scratch, d.text(rec.value)) { d.attrs[a.to_u64()].value = d.add_text(scratch) }
+            a = next
         }
     }
 }
 
-/// Paths whose commands are known more exactly than their `d` attribute tells.
-pub struct PathCache {
-    pub items: Vec<PathItem>
-    pub ranges: Map<u32, (u64, u64)>
+/// Range of one cached path in `PathCache`.
+@derive(Copy)
+pub struct PathCacheRange {
+    pub cmd_from: u32
+    pub cmd_to: u32
+    pub arg_from: u32
+    pub curve_from: u32
+    pub curve_to: u32
 }
 
-pub fn PathCache.new() -> PathCache { PathCache { items: [], ranges: Map.new() } }
+/// Paths whose commands are known more exactly than their `d` attribute tells.
+pub struct PathCache {
+    pub cmds: Vec<u8>
+    pub args: Vec<f64>
+    /// `(cmd_offset_within_path, curve_index)` pairs for arcs with saved curves.
+    pub curves: Vec<(u32, u32)>
+    pub ranges: Map<u32, PathCacheRange>
+    /// 0 = no later path plugin, 1 = mergePaths follows, 2 = convertPathData follows.
+    pub keep_mode: u8
+}
+
+pub fn PathCache.new() -> PathCache { PathCache { cmds: [], args: [], curves: [], ranges: Map.new(), keep_mode: 2 } }
 
 pub fn PathCache.clear(mut c: PathCache) {
-    c.items.clear()
+    c.cmds.clear()
+    c.args.clear()
+    c.curves.clear()
     c.ranges.clear()
 }
 
 pub fn PathCache.put(mut c: PathCache, node: u32, items: [PathItem]) {
-    c.ranges.insert(node, (c.items.len(), c.items.len() + items.len()))
-    for it in items { c.items.push(it) }
+    let cmd_from = c.cmds.len().to_u32()
+    let arg_from = c.args.len().to_u32()
+    let curve_from = c.curves.len().to_u32()
+    for idx in 0..items.len() {
+        let it = items[idx]
+        c.cmds.push(it.cmd)
+        for j in 0..it.n.to_u64() { c.args.push(it.args[j]) }
+        if it.curve != NIL { c.curves.push((idx.to_u32(), it.curve)) }
+    }
+    c.ranges.insert(node, PathCacheRange { cmd_from, cmd_to: c.cmds.len().to_u32(), arg_from, curve_from, curve_to: c.curves.len().to_u32() })
+}
+
+pub fn PathCache.put_kept(mut c: PathCache, node: u32, items: [PathItem], kept: [u32], keep_curves: bool) {
+    let cmd_from = c.cmds.len().to_u32()
+    let arg_from = c.args.len().to_u32()
+    let curve_from = c.curves.len().to_u32()
+    for idx in 0..kept.len() {
+        let it = items[kept[idx].to_u64()]
+        c.cmds.push(it.cmd)
+        for j in 0..it.n.to_u64() { c.args.push(it.args[j]) }
+        if keep_curves && it.curve != NIL { c.curves.push((idx.to_u32(), it.curve)) }
+    }
+    c.ranges.insert(node, PathCacheRange { cmd_from, cmd_to: c.cmds.len().to_u32(), arg_from, curve_from, curve_to: c.curves.len().to_u32() })
 }
 
 /// The commands of a path: the known ones, or its `d` attribute read again.
@@ -502,7 +568,23 @@ pub fn PathCache.load(c: PathCache, d: Doc, node: u32, value: Span, mut out: Vec
     if c.ranges.len() > 0 {
         if c.ranges.lookup(node) is .Some(r) {
             out.clear()
-            for k in r.0..r.1 { out.push(c.items[k]) }
+            let count = (r.cmd_to - r.cmd_from).to_u64()
+            out.reserve(count)
+            let ap = r.arg_from.to_u64()
+            for k in r.cmd_from.to_u64()..r.cmd_to.to_u64() {
+                let cmd = c.cmds[k]
+                let n = path_arity(cmd)
+                let a = ZERO7
+                for j in 0..n.to_u64() {
+                    a[j] = c.args[ap]
+                    ap += 1
+                }
+                out.push(PathItem.of(cmd, n, a))
+            }
+            for k in r.curve_from.to_u64()..r.curve_to.to_u64() {
+                let pair = c.curves[k]
+                out[pair.0.to_u64()].curve = pair.1
+            }
             return
         }
     }

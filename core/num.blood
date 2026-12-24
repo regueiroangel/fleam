@@ -31,7 +31,14 @@ pub fn is_integer(x: f64) -> bool { x.is_finite() && x.trunc() == x }
 pub fn js_to_fixed(x: f64, p: u32) -> f64 {
     let m = pow10(p)
     let t = x.abs() * m
-    if t < 1e14 {
+    if t < 1e9 {
+        let f = t.floor()
+        let d = t - f
+        if d < 0.499999 || d > 0.500001 {
+            let r = (if d > 0.5 { f + 1.0 } else { f }) / m
+            return if x < 0.0 { -r } else { r }
+        }
+    } else if t < 1e14 {
         let f = t.floor()
         let d = t - f
         if d < 0.499 || d > 0.501 {
@@ -71,52 +78,64 @@ pub fn scan_number(s: [u8], at: u64) -> Scanned {
     let digits: u64 = 0
     let any = false
     let frac: i64 = 0
+    while i < n && s[i] == '0' {
+        any = true
+        i += 1
+    }
     while i < n && is_digit(s[i]) {
         any = true
         if digits < 19 {
             mant = mant * 10 + (s[i] - '0').to_u64()
-            if mant != 0 { digits += 1 }
-        } else {
-            digits += 1
         }
+        digits += 1
         i += 1
     }
     if i < n && s[i] == '.' {
         i += 1
+        if mant == 0 {
+            while i < n && s[i] == '0' {
+                any = true
+                frac += 1
+                i += 1
+            }
+        }
         while i < n && is_digit(s[i]) {
             any = true
             if digits < 19 {
                 mant = mant * 10 + (s[i] - '0').to_u64()
-                if mant != 0 { digits += 1 }
                 frac += 1
-            } else {
-                digits += 1
             }
+            digits += 1
             i += 1
         }
     }
     if !any { return Scanned { value: 0.0, end: at } }
-    let num_end = i
-    let exp: i64 = 0
-    if i < n && (s[i] == 'e' || s[i] == 'E') {
-        i += 1
-        let eneg = false
-        if i < n && (s[i] == '-' || s[i] == '+') {
-            eneg = s[i] == '-'
-            i += 1
+    if i >= n || (s[i] != 'e' && s[i] != 'E') {
+        if digits < 19 && mant <= 9_007_199_254_740_992 && frac <= 22 {
+            let m = mant.to_f64()
+            let v = if frac == 0 { m } else { m / POW10[frac.to_u64()] }
+            return Scanned { value: if neg { -v } else { v }, end: i }
         }
-        let e: i64 = 0
-        while i < n && is_digit(s[i]) {
-            if e < 100000 { e = e * 10 + (s[i] - '0').to_i64() }
-            i += 1
-            num_end = i
-        }
-        exp = if eneg { 0 - e } else { e }
+        let v = std.num.parse_f64_bytes(s[start..i]) ?? 0.0
+        return Scanned { value: if neg { -v } else { v }, end: i }
     }
-    let e10 = exp - frac
+    let num_end = i
+    i += 1
+    let eneg = false
+    if i < n && (s[i] == '-' || s[i] == '+') {
+        eneg = s[i] == '-'
+        i += 1
+    }
+    let e: i64 = 0
+    while i < n && is_digit(s[i]) {
+        if e < 100000 { e = e * 10 + (s[i] - '0').to_i64() }
+        i += 1
+        num_end = i
+    }
+    let e10 = (if eneg { 0 - e } else { e }) - frac
     if digits < 19 && mant <= 9_007_199_254_740_992 && e10 >= -22 && e10 <= 22 {
         let m = mant.to_f64()
-        let v = if e10 < 0 { m / POW10[(0 - e10).to_u64()] } else { m * POW10[e10.to_u64()] }
+        let v = if e10 == 0 { m } else if e10 < 0 { m / POW10[(0 - e10).to_u64()] } else { m * POW10[e10.to_u64()] }
         return Scanned { value: if neg { -v } else { v }, end: i }
     }
     let v = std.num.parse_f64_bytes(s[start..num_end]) ?? 0.0

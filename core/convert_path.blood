@@ -39,6 +39,7 @@ struct Rounding {
     low: f64
     mid: f64
     high: f64
+    err_high: f64
 }
 
 @derive(Copy)
@@ -47,29 +48,71 @@ struct Circle { center: [f64; 2], radius: f64 }
 @derive(Copy)
 struct PathSafety { use_z: bool, stroke: bool, linecap: bool, marker_mid: bool }
 
+@derive(Copy)
+pub struct PathPos {
+    pub base: [f64; 2]
+    pub coords: [f64; 2]
+}
+
 /// Storage reused between paths.
 pub struct PathWork {
     pub items: Vec<PathItem>
+    pub pos: Vec<PathPos>
     pub order: Vec<u32>
     pub kept: Vec<u32>
-    /// Curves that arcs came from.
     /// The curves arcs came from. Cached path data refers to them, so they last as long as the cache.
     pub curves: Vec<[f64; 6]>
     pub scratch: std.bytes.Bytes
     pub taken: Vec<u32>
 }
 
-pub fn PathWork.new() -> PathWork { PathWork { items: [], order: [], kept: [], curves: [], scratch: std.bytes.Bytes.new(), taken: [] } }
+pub fn PathWork.new() -> PathWork { PathWork { items: [], pos: [], order: [], kept: [], curves: [], scratch: std.bytes.Bytes.new(), taken: [] } }
 
 const PI: f64 = 3.141592653589793
 
 @inline
 priv fn Rounding.one(r: Rounding, x: f64) -> f64 {
     if !r.strong { return js_round(x) }
-    let fixed = js_round(x * r.mid) / r.mid
+    if x.trunc() == x && x.abs() < 1e12 { return x }
+    let xm = x * r.mid
+    let fm = js_round(xm)
+    if xm.abs() < 1e12 {
+        let fl = js_round(x * r.low)
+        if (10.0 * fl - xm).abs() > 1.05 { return fm / r.mid }
+        let fixed = fm / r.mid
+        if fixed == x { return x }
+        let rounded = fl / r.low
+        return if js_round((rounded - x).abs() * r.high) >= r.err_high { fixed } else { rounded }
+    }
+    let fixed = fm / r.mid
     if fixed == x { return x }
     let rounded = js_round(x * r.low) / r.low
-    if js_round((rounded - x).abs() * r.high) / r.high >= r.error { fixed } else { rounded }
+    if js_round((rounded - x).abs() * r.high) >= r.err_high { fixed } else { rounded }
+}
+
+/// Returns `Rounding.one(r, x) * 1000` as an integer for `r.strong && r.p == 3 && x.abs() < 1e6`.
+@inline
+priv fn round_milli(r: Rounding, x: f64) -> i64 {
+    let xm = x * 1e3
+    let fm = js_round(xm)
+    let fl = js_round(x * 100.0)
+    if (10.0 * fl - xm).abs() > 1.05 { return fm.to_i64() }
+    let fixed = fm / 1e3
+    if fixed == x { return fm.to_i64() }
+    let rounded = fl / 100.0
+    if js_round((rounded - x).abs() * 1e4) >= r.err_high { fm.to_i64() } else { fl.to_i64() * 10 }
+}
+
+@inline
+priv fn milli_num_len(m: i64, strip: bool) -> (u64, bool, bool, bool) {
+    let neg = m < 0
+    let v = (if neg { -m } else { m }).to_u32()
+    let w = v / 1000
+    let f = v - w * 1000
+    let sign: u64 = if neg { 1 } else { 0 }
+    let whole: u64 = if w >= 1000 { if w >= 100000 { 6 } else if w >= 10000 { 5 } else { 4 } } else if w >= 100 { 3 } else if w >= 10 { 2 } else if w > 0 || f == 0 || !strip { 1 } else { 0 }
+    let frac: u64 = if f == 0 { 0 } else if f % 10 != 0 { 4 } else if f % 100 != 0 { 3 } else { 2 };
+    (sign + whole + frac, neg, w == 0 && f != 0, f != 0)
 }
 
 @inline
@@ -100,7 +143,9 @@ priv fn lower_cmd(c: u8) -> u8 { if c < 'a' { c + 32 } else { c } }
 priv fn from_end(a: [f64; 7], n: u8, back: u8) -> f64 { if back > n { 0.0 / 0.0 } else { a[(n - back).to_u64()] } }
 
 /// Turns absolute commands into relative ones and records absolute positions.
-priv fn to_relative(mut items: Vec<PathItem>) {
+priv fn to_relative(mut items: Vec<PathItem>, mut pos: Vec<PathPos>) {
+    pos.clear()
+    pos.reserve(items.len())
     let start: [f64; 2] = [0.0, 0.0]
     let cur: [f64; 2] = [0.0, 0.0]
     let prev: [f64; 2] = [0.0, 0.0]
@@ -132,8 +177,7 @@ priv fn to_relative(mut items: Vec<PathItem>) {
             }
             if i != 0 { items[i].cmd = l }
         }
-        items[i].base = prev
-        items[i].coords = cur
+        pos.push(PathPos { base: prev, coords: cur })
         prev = cur
     }
 }
@@ -292,8 +336,8 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
         let cmd = w.items[ii].cmd
         let n = w.items[ii].n
         let data = w.items[ii].args
-        let base = w.items[ii].base
-        let coords = w.items[ii].coords
+        let base = w.pos[ii].base
+        let coords = w.pos[ii].coords
         let prev_cmd: u8 = if prev == NIL { 0 } else { w.items[prev.to_u64()].cmd }
         let next: u32 = if at + 1 < w.order.len() { w.order[at + 1] } else { NIL }
         if cmd == 'z' || cmd == 'Z' {
@@ -315,9 +359,9 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                     let angle = arc_angle(sdata, circle.center)
                     let sweep = if sdata[5] * sdata[0] - sdata[4] * sdata[1] > 0.0 { 1.0 } else { 0.0 }
                     let first = PathItem.of('a', 7, [radius, radius, 0.0, 0.0, sweep, sdata[4], sdata[5]])
-                    first.base = base
-                    first.coords = coords
+                    let first_pos = PathPos { base, coords }
                     let second = first
+                    let second_pos = first_pos
                     let has_second = false
                     let rc: [f64; 2] = [circle.center[0] - sdata[4], circle.center[1] - sdata[5]]
                     let has_prev = false
@@ -335,9 +379,9 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         }
                         if fits {
                             w.taken.push(prev)
-                            first.base = p.base
-                            first.args[5] = first.coords[0] - first.base[0]
-                            first.args[6] = first.coords[1] - first.base[1]
+                            first_pos.base = w.pos[prev.to_u64()].base
+                            first.args[5] = first_pos.coords[0] - first_pos.base[0]
+                            first.args[6] = first_pos.coords[1] - first_pos.base[1]
                             angle += arc_angle(pd, [pd[4] + circle.center[0], pd[5] + circle.center[1]])
                             if angle > PI { first.args[3] = 1.0 }
                             has_prev = true
@@ -350,6 +394,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         next = if j < w.order.len() { w.order[j] } else { NIL }
                         if next == NIL { break }
                         let nx = w.items[next.to_u64()]
+                        let nx_pos = w.pos[next.to_u64()]
                         if nx.cmd != 'c' && nx.cmd != 's' { break }
                         if nx.cmd == 's' {
                             let before = w.items[w.order[j - 1].to_u64()]
@@ -365,17 +410,16 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         if angle > PI { first.args[3] = 1.0 }
                         w.taken.push(next)
                         if 2.0 * PI - angle > 1e-3 {
-                            first.coords = nx.coords
-                            first.args[5] = first.coords[0] - first.base[0]
-                            first.args[6] = first.coords[1] - first.base[1]
+                            first_pos.coords = nx_pos.coords
+                            first.args[5] = first_pos.coords[0] - first_pos.base[0]
+                            first.args[6] = first_pos.coords[1] - first_pos.base[1]
                         } else {
                             // A full circle needs two arcs.
                             first.args[5] = 2.0 * (rc[0] - nd[4])
                             first.args[6] = 2.0 * (rc[1] - nd[5])
-                            first.coords = [first.base[0] + first.args[5], first.base[1] + first.args[6]]
-                            second = PathItem.of('a', 7, [radius, radius, 0.0, 0.0, sweep, nx.coords[0] - first.coords[0], nx.coords[1] - first.coords[1]])
-                            second.coords = nx.coords
-                            second.base = first.coords
+                            first_pos.coords = [first_pos.base[0] + first.args[5], first_pos.base[1] + first.args[6]]
+                            second = PathItem.of('a', 7, [radius, radius, 0.0, 0.0, sweep, nx_pos.coords[0] - first_pos.coords[0], nx_pos.coords[1] - first_pos.coords[1]])
+                            second_pos = PathPos { base: first_pos.coords, coords: nx_pos.coords }
                             has_second = true
                             j += 1
                             break
@@ -403,6 +447,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         }
                         let taken = w.taken.len()
                         let arc = first
+                        let arc_coords = first_pos.coords
                         let have_arc = true
                         let extra = has_second
                         if has_prev {
@@ -413,11 +458,12 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                             p.cmd = 'a'
                             p.n = 7
                             p.args = first.args
-                            p.coords = first.coords
                             w.items[prev.to_u64()] = p
+                            w.pos[prev.to_u64()].coords = first_pos.coords
                             prev_cmd = 'a'
-                            base = first.coords
+                            base = first_pos.coords
                             arc = second
+                            arc_coords = second_pos.coords
                             have_arc = has_second
                             extra = false
                         }
@@ -427,16 +473,14 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         } else {
                             let gone = taken - 1 - (if has_prev { 1u64 } else { 0u64 })
                             if gone > 0 {
-                                let from = at + 1
                                 if extra {
-                                    w.order[from] = w.items.len().to_u32()
+                                    let sid = w.items.len().to_u32()
                                     w.items.push(second)
-                                    from += 1
-                                    gone -= 1
-                                }
-                                if gone > 0 {
-                                    for m in from + gone..w.order.len() { w.order[m - gone] = w.order[m] }
-                                    w.order.truncate(w.order.len() - gone)
+                                    w.pos.push(second_pos)
+                                    w.order[at + gone] = sid
+                                    index = at + gone
+                                } else {
+                                    index = at + 1 + gone
                                 }
                             }
                         }
@@ -444,7 +488,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                         cmd = 'a'
                         n = 7
                         data = arc.args
-                        coords = arc.coords
+                        coords = arc_coords
                     }
                 }
             }
@@ -561,7 +605,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
                 if cmd == 'm' || (w.items[p].args[0] >= 0.0) == (data[0] >= 0.0) {
                     w.items[p].args[0] += data[0]
                     if cmd == 'm' { w.items[p].args[1] += data[1] }
-                    w.items[p].coords = coords
+                    w.pos[p].coords = coords
                     w.order[at] = prev
                     continue
                 }
@@ -619,8 +663,7 @@ priv fn filter_items(mut w: PathWork, o: ConvertPathData, r: Rounding, safe: Pat
             w.items[ii].cmd = cmd
             w.items[ii].n = n
             w.items[ii].args = data
-            w.items[ii].base = base
-            w.items[ii].coords = coords
+            w.pos[ii] = PathPos { base, coords }
         }
         if (cmd == 'z' || cmd == 'Z') && o.remove_useless {
             let first_draw = prev_cmd == 'm' || prev_cmd == 'M'
@@ -648,6 +691,7 @@ priv fn fix_next(mut w: PathWork, next: u32, data: [f64; 7], n: u8) {
 /// Switches commands to absolute coordinates where that is shorter.
 priv fn to_mixed(mut w: PathWork, o: ConvertPathData, r: Rounding) {
     let st = NumberStyle { leading_zero: o.leading_zero, negative_extra_space: o.negative_extra_space }
+    let fast3 = r.strong && r.p == 3 && !o.force_absolute_path
     let prev = w.kept[0].to_u64()
     for k in 1..w.kept.len() {
         let i = w.kept[k].to_u64()
@@ -658,26 +702,74 @@ priv fn to_mixed(mut w: PathWork, o: ConvertPathData, r: Rounding) {
             continue
         }
         let n = it.n.to_u64()
+        let base = w.pos[i].base
         let ab = it.args
-        let re = it.args
         match cmd {
-            'h' => { ab[0] += it.base[0] }
-            'v' => { ab[0] += it.base[1] }
+            'h' => { ab[0] += base[0] }
+            'v' => { ab[0] += base[1] }
             'a' => {
-                ab[5] += it.base[0]
-                ab[6] += it.base[1]
+                ab[5] += base[0]
+                ab[6] += base[1]
             }
             _ => {
                 let j: u64 = 0
                 while j < n {
-                    ab[j] += it.base[0]
-                    ab[j + 1] += it.base[1]
+                    ab[j] += base[0]
+                    ab[j + 1] += base[1]
                     j += 2
                 }
             }
         }
+        if fast3 {
+            let ok_range = for j in 0..n {
+                if !(ab[j].abs() < 1e6 && it.args[j].abs() < 1e6) { break false }
+            } else {
+                true
+            }
+            if ok_range {
+                let re_dirty = cmd == 'm' || cmd == 'h' || cmd == 'v' || cmd == 'a'
+                let rl: u64 = 0
+                let prev_frac = false
+                for j in 0..n {
+                    let m = if re_dirty { round_milli(r, it.args[j]) } else { js_round(it.args[j] * 1e3).to_i64() }
+                    let (len, neg, sub1, is_frac) = milli_num_len(m, st.leading_zero)
+                    rl += len
+                    let tight = j == 0 || (st.negative_extra_space && (neg || (st.leading_zero && !neg && sub1 && prev_frac)))
+                    if !tight { rl += 1 }
+                    prev_frac = is_frac
+                }
+                let al: u64 = 0
+                prev_frac = false
+                for j in 0..n {
+                    let m = round_milli(r, ab[j])
+                    let (len, neg, sub1, is_frac) = milli_num_len(m, st.leading_zero)
+                    al += len
+                    let tight = j == 0 || (st.negative_extra_space && (neg || (st.leading_zero && !neg && sub1 && prev_frac)))
+                    if !tight { al += 1 }
+                    if al >= rl { break }
+                    prev_frac = is_frac
+                }
+                if al < rl {
+                    let absolute = true
+                    let p = w.items[prev]
+                    if o.negative_extra_space && cmd == p.cmd && al == rl - 1 {
+                        let d = it.args[0]
+                        let tail = from_end(p.args, p.n, 1)
+                        if d < 0.0 || (d > 0.0 && d < 1.0 && !tail.is_nan() && is_fraction(tail)) { absolute = false }
+                    }
+                    if absolute {
+                        r.all(mut ab, n)
+                        w.items[i].cmd = cmd - 32
+                        w.items[i].args = ab
+                    }
+                }
+                prev = i
+                continue
+            }
+        }
+        let re = it.args
         r.all(mut ab, n)
-        r.all(mut re, n)
+        if !r.on || cmd == 'm' || cmd == 'h' || cmd == 'v' || cmd == 'a' { r.all(mut re, n) }
         let absolute = o.force_absolute_path
         if !absolute {
             let al = args_len(ab[..n], st, mut w.scratch)
@@ -707,14 +799,17 @@ pub fn convert_path_data(mut d: Doc, o: ConvertPathData, mut w: PathWork, mut ca
     let on = o.float_precision >= 0
     let p: u32 = if on { o.float_precision.to_u32() } else { 0 }
     let strong = on && p > 0 && p < 20
+    let error = if on { js_to_fixed(1.0 / pow10(p), p) } else { 1e-2 }
+    let high = pow10(p + 1)
     let r = Rounding {
         on, p, strong
-        error: if on { js_to_fixed(1.0 / pow10(p), p) } else { 1e-2 }
+        error
         arc_threshold: o.arc_threshold
         arc_tolerance: o.arc_tolerance
         low: pow10(if p > 0 { p - 1 } else { 0 })
         mid: pow10(p)
-        high: pow10(p + 1)
+        high
+        err_high: if 10.0 / high >= error { 10.0 } else { 11.0 }
     }
     let i: u32 = 0
     loop {
@@ -738,12 +833,14 @@ pub fn convert_path_data(mut d: Doc, o: ConvertPathData, mut w: PathWork, mut ca
         let marker_mid = computed_style(d, mut sheet, i, N_MARKER_MID).kind != .Missing
         let draws = false
         w.order.clear()
+        w.order.reserve(w.items.len())
+        w.kept.reserve(w.items.len())
         for k in 0..w.items.len() {
             w.order.push(k.to_u32())
             let c = w.items[k].cmd
             if c != 'm' && c != 'M' { draws = true }
         }
-        to_relative(mut w.items)
+        to_relative(mut w.items, mut w.pos)
         filter_items(mut w, o, r, PathSafety { use_z, stroke: has_stroke, linecap: has_linecap, marker_mid })
         if o.utilize_absolute { to_mixed(mut w, o, r) }
         if draws && (d.find_attr(i, N_MARKER_START) != NIL || d.find_attr(i, N_MARKER_END) != NIL) {
@@ -757,20 +854,28 @@ pub fn convert_path_data(mut d: Doc, o: ConvertPathData, mut w: PathWork, mut ca
                 w.items.push(PathItem.of('z', 0, ZERO7))
             }
         }
-        let off = d.buf.len().to_u32()
-        push_path(mut d.buf, w.items, w.kept, p.to_i64(), o.no_space_after_flags)
-        d.attrs[a.to_u64()].value = Span { off, len: d.buf.len().to_u32() - off }
-        remember(mut w, i, p, mut cache)
+        let old = d.attrs[a.to_u64()].value
+        w.scratch.clear()
+        w.scratch.reserve(old.len.to_u64() + 16)
+        push_path(mut w.scratch, w.items, w.kept, p.to_i64(), o.no_space_after_flags)
+        if w.scratch.len() <= old.len.to_u64() {
+            d.buf.copy_from_slice(old.off.to_u64(), w.scratch, 0, w.scratch.len())
+            d.attrs[a.to_u64()].value = Span { off: old.off, len: w.scratch.len().to_u32() }
+        } else {
+            d.attrs[a.to_u64()].value = d.add_text(w.scratch)
+        }
+        if cache.keep_mode > 0 { remember(mut w, i, p, mut cache) }
     }
 }
 
 /// Keeps the commands of a path in `cache` when its text lost some of their digits, or the curves
 /// its arcs came from.
 priv fn remember(mut w: PathWork, node: u32, p: u32, mut cache: PathCache) {
+    let keep_curves = cache.keep_mode >= 2
     let exact = true
     for k in w.kept {
         let it = w.items[k.to_u64()]
-        if it.curve != NIL { exact = false }
+        if keep_curves && it.curve != NIL { exact = false }
         for j in 0..it.n.to_u64() { if to_fixed(it.args[j], p) != it.args[j] { exact = false } }
         if !exact { break }
     }
@@ -778,7 +883,5 @@ priv fn remember(mut w: PathWork, node: u32, p: u32, mut cache: PathCache) {
         if cache.ranges.len() > 0 { let _ = cache.ranges.remove(node) }
         return
     }
-    let from = cache.items.len()
-    for k in w.kept { cache.items.push(w.items[k.to_u64()]) }
-    cache.ranges.insert(node, (from, cache.items.len()))
+    cache.put_kept(node, w.items, w.kept, keep_curves)
 }

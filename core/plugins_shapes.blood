@@ -56,7 +56,6 @@ pub struct ConvertShapeToPath {
 
 pub fn convert_shape_to_path(mut d: Doc, o: ConvertShapeToPath) {
     let items: Vec<PathItem> = []
-    let order: Vec<u32> = []
     let i = next_in_tree(d, 0, 0)
     while i != NIL {
         let n = d.node(i)
@@ -128,10 +127,8 @@ pub fn convert_shape_to_path(mut d: Doc, o: ConvertShapeToPath) {
             }
         }
         if items.len() > 0 {
-            order.clear()
-            for k in 0..items.len() { order.push(k.to_u32()) }
             let off = d.buf.len().to_u32()
-            push_path(mut d.buf, items, order, o.float_precision, false)
+            let _ = push_path_segment(mut d.buf, items, o.float_precision, false, .Start)
             let v = Span { off, len: d.buf.len().to_u32() - off }
             d.nodes[i.to_u64()].name = N_PATH
             d.set_attr(i, N_D, v)

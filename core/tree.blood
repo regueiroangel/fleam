@@ -91,11 +91,13 @@ pub fn row_deprecates(row: u32, name: u32, unsafe_too: bool) -> bool {
 
 /// Is `value` the default of attribute `name` on the element of `row`?
 pub fn is_default_value(row: u32, name: u32, value: [u8]) -> bool {
-    for i in DEFAULT_OFFS[row.to_u64()]..DEFAULT_OFFS[row.to_u64() + 1] {
-        if DEFAULT_NAME[i.to_u64()] != name { continue }
-        let v = DEFAULT_VALUE[i.to_u64()]
-        let a = (v >> 8).to_u64()
-        return std.bytes.eq(DEFAULT_TEXT[a..a + (v & 255).to_u64()], value)
+    let from = DEFAULT_OFFS[row.to_u64()].to_u64()
+    let to = DEFAULT_OFFS[row.to_u64() + 1].to_u64()
+    for i in from..to {
+        if DEFAULT_NAME[i].to_u32() != name { continue }
+        let v = DEFAULT_VALUE[i].to_u64()
+        let a = v >> 6
+        return std.bytes.eq(DEFAULT_TEXT[a..a + (v & 63)], value)
     }
     false
 }
@@ -128,8 +130,10 @@ pub fn next_url_reference(s: [u8], at: u64) -> Option<(u64, u64, u64)> {
     let n = s.len()
     let i = at
     while i + 6 <= n {
-        if s[i] != 'u' || s[i + 1] != 'r' || s[i + 2] != 'l' || s[i + 3] != '(' || (i > 0 && word_char(s[i - 1])) {
-            i += 1
+        i = std.bytes.find(s, i, n, b"url(")
+        if i + 6 > n { return .None }
+        if i > 0 && word_char(s[i - 1]) {
+            i += 4
             continue
         }
         let k = i + 4
@@ -147,7 +151,7 @@ pub fn next_url_reference(s: [u8], at: u64) -> Option<(u64, u64, u64)> {
                 e += 1
             }
         }
-        i += 1
+        i += 4
     }
     .None
 }
@@ -159,16 +163,16 @@ pub fn includes_css_var(s: [u8]) -> bool {
     let n = s.len()
     let i: u64 = 0
     while i + 3 < n {
-        if s[i] == 'v' && s[i + 1] == 'a' && s[i + 2] == 'r' {
-            let k = i + 3
+        i = std.bytes.find(s, i, n, b"var")
+        if i + 3 >= n { return false }
+        let k = i + 3
+        while k < n && js_space_at(s, k) > 0 { k += js_space_at(s, k) }
+        if k < n && s[k] == '(' {
+            k += 1
             while k < n && js_space_at(s, k) > 0 { k += js_space_at(s, k) }
-            if k < n && s[k] == '(' {
-                k += 1
-                while k < n && js_space_at(s, k) > 0 { k += js_space_at(s, k) }
-                if k + 1 < n && s[k] == '-' && s[k + 1] == '-' { return true }
-            }
+            if k + 1 < n && s[k] == '-' && s[k + 1] == '-' { return true }
         }
-        i += 1
+        i += 3
     }
     false
 }

@@ -40,7 +40,7 @@ pub fn convert_colors(mut d: Doc, o: ConvertColors, mut v: std.bytes.Bytes) {
                     v.push_str("currentColor")
                 }
             }
-            if o.names2hex { swap_color(mut v, mut key, COLOR_NAMES_TEXT, COLOR_NAMES_OFFS) }
+            if o.names2hex { swap_color_hash(mut v, mut key, CSS_NAME_HEX_TEXT, CSS_NAME_HEX_OFFS) }
             if o.rgb2hex { rgb_to_hex(mut v) }
             if o.convert_case != .Keep && !std.bytes.eq(v, b"currentColor") && !includes_url_reference(v) && !includes_css_var(v) {
                 for j in 0..v.len() {
@@ -68,6 +68,19 @@ priv fn inside_mask(d: Doc, i: u32) -> bool {
         p = d.node(p).parent
     }
     false
+}
+
+/// Replaces `v` with `#` + its hex partner in a table of pairs, ignoring letter case.
+priv fn swap_color_hash(mut v: std.bytes.Bytes, mut key: std.bytes.Bytes, text: [u8], offs: [u16]) {
+    if v.len() < 3 || v.len() > 24 { return }
+    key.clear()
+    let s: [u8] = v
+    for c in s { key.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    if find_pair(text, offs, key) is .Some(r) {
+        v.clear()
+        v.push_byte('#')
+        v.push_bytes(text[r.0..r.1])
+    }
 }
 
 /// Replaces `v` with its partner in a table of pairs, ignoring letter case.

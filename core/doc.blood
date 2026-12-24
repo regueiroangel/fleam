@@ -74,9 +74,18 @@ pub fn Names.new() -> Names {
     Names { text, spans: [], table: [] }
 }
 
+/// Empty table initialized lazily on `reset`.
+pub fn Names.lazy() -> Names { Names { text: std.bytes.Bytes.new(), spans: [], table: [] } }
+
 /// Forgets the names of the last document.
 pub fn Names.reset(mut n: Names) {
-    n.text.truncate(NAME_TEXT.len())
+    if n.text.len() < NAME_TEXT.len() {
+        n.text.clear()
+        n.text.reserve(NAME_TEXT.len() + 256)
+        n.text.push_bytes(NAME_TEXT)
+    } else {
+        n.text.truncate(NAME_TEXT.len())
+    }
     n.spans.clear()
     n.table.clear()
 }

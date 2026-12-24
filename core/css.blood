@@ -43,6 +43,10 @@ pub struct Sheet {
     /// Bitset of built-in property ids set by any rule in `rules`.
     pub prop_mask: [u64; 7]
     pub has_other_prop: bool
+    /// Bitset of built-in attribute ids present anywhere in `d.attrs`.
+    pub doc_attr_mask: [u64; 7]
+    pub has_other_attr: bool
+    pub has_inline_style: bool
 }
 
 @derive(Copy, Eq)
@@ -358,12 +362,33 @@ pub fn read_sheet(mut d: Doc, mut sheet: Sheet, from: u64, to: u64, dynamic: boo
     }
 }
 
-pub fn Sheet.new() -> Sheet { Sheet { rules: [], parts: [], decls: [], inline: Map.new(), parents: [], prop_mask: [0, 0, 0, 0, 0, 0, 0], has_other_prop: false } }
+pub fn Sheet.new() -> Sheet {
+    Sheet {
+        rules: [], parts: [], decls: [], inline: Map.new(), parents: []
+        prop_mask: [0, 0, 0, 0, 0, 0, 0], has_other_prop: false
+        doc_attr_mask: [0, 0, 0, 0, 0, 0, 0], has_other_attr: false, has_inline_style: false
+    }
+}
 
 /// Reads every `<style>` element, sorting its rules by specificity.
 pub fn collect_sheet(mut d: Doc) -> Sheet {
     let sheet = Sheet.new()
-    for n in d.nodes { sheet.parents.push(n.parent) }
+    sheet.parents.reserve(d.nodes.len())
+    let has_style_elem = false
+    for n in d.nodes {
+        sheet.parents.push(n.parent)
+        if n.kind == .Element && n.name == N_STYLE && n.parent != NIL { has_style_elem = true }
+    }
+    for a in d.attrs {
+        let id = a.name
+        if id < NAME_COUNT {
+            sheet.doc_attr_mask[(id >> 6).to_u64()] |= 1u64 << (id & 63).to_u64()
+            if id == N_STYLE { sheet.has_inline_style = true }
+        } else {
+            sheet.has_other_attr = true
+        }
+    }
+    if !has_style_elem { return sheet }
     let i: u32 = 0
     loop {
         i = next_in_tree(d, i, 0)
@@ -525,20 +550,22 @@ pub fn inline_declarations(d: Doc, mut sheet: Sheet, v: Span) -> (u32, u32) {
 
 /// The value `prop` gets on `i` itself, from its attributes, the matching rules and its `style`.
 pub fn own_style(d: Doc, mut sheet: Sheet, i: u32, prop: u32) -> Style {
+    let known = prop < NAME_COUNT
+    let doc_has = if known { ((sheet.doc_attr_mask[(prop >> 6).to_u64()] >> (prop & 63).to_u64()) & 1) != 0 } else { sheet.has_other_attr }
+    let rule_has = sheet.rules.len() > 0 && (if known { ((sheet.prop_mask[(prop >> 6).to_u64()] >> (prop & 63).to_u64()) & 1) != 0 } else { sheet.has_other_prop })
+    if !doc_has && !rule_has && !sheet.has_inline_style { return NO_STYLE }
     let have = NO_STYLE
     // An attribute, or a normal declaration: a later one replaces it.
     let weak = false
-    if (name_flags(prop) & AT_PRESENTATION) != 0 {
+    if doc_has && (name_flags(prop) & AT_PRESENTATION) != 0 {
         if d.attr(i, prop) is .Some(v) {
             have = Style { kind: .Static, value: v, inherited: false }
             weak = true
         }
     }
-    let style = d.find_attr(i, N_STYLE)
-    let rule_has = sheet.rules.len() > 0 && (if prop < NAME_COUNT { ((sheet.prop_mask[(prop >> 6).to_u64()] >> (prop & 63).to_u64()) & 1) != 0 } else { sheet.has_other_prop })
+    let style = if sheet.has_inline_style { d.find_attr(i, N_STYLE) } else { NIL }
     if style == NIL && !rule_has { return have }
     let (inline_from, inline_to) = if style == NIL { (0u32, 0u32) } else { inline_declarations(d, mut sheet, d.attrs[style.to_u64()].value) }
-    let known = prop < NAME_COUNT
     let name = d.names.text_of(prop)
     if rule_has {
         for r in sheet.rules {
@@ -584,6 +611,10 @@ pub fn own_style(d: Doc, mut sheet: Sheet, i: u32, prop: u32) -> Style {
 
 /// The computed value of `prop` on `i`, inherited from its ancestors where the property inherits.
 pub fn computed_style(d: Doc, mut sheet: Sheet, i: u32, prop: u32) -> Style {
+    let known = prop < NAME_COUNT
+    let doc_has = if known { ((sheet.doc_attr_mask[(prop >> 6).to_u64()] >> (prop & 63).to_u64()) & 1) != 0 } else { sheet.has_other_attr }
+    let rule_has = sheet.rules.len() > 0 && (if known { ((sheet.prop_mask[(prop >> 6).to_u64()] >> (prop & 63).to_u64()) & 1) != 0 } else { sheet.has_other_prop })
+    if !doc_has && !rule_has && !sheet.has_inline_style { return NO_STYLE }
     let s = own_style(d, mut sheet, i, prop)
     if s.kind != .Missing { return s }
     let f = name_flags(prop)
