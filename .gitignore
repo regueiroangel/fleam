@@ -21,5 +21,5 @@ corpus/svg/
 corpus/large/
 
 /out/
-video/sound/score.wav
+video/public/score.wav
 __pycache__/

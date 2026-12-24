@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """The score of the fleam film. Everything is worked out here with numpy: no samples, no presets. Released as CC0.
 
-  python3 score.py            reads cues.json, writes score.wav
+  python3 score.py            reads ../src/timeline.json, writes ../public/score.wav
 
 The instruments and the desk come from Arteria's own score (github.com/regueiroangel/arteria, video/sound/score.py, CC0).
-D minor at 120 beats a minute. The times come from cues.json, so a picture that moves takes its sound with it."""
+D minor at 120 beats a minute. The times come from the timeline of the film, so a picture that moves takes its sound with it."""
 import json, pathlib, sys, wave
 import numpy as np
 
-here = pathlib.Path(__file__).resolve().parent
-sheet = json.loads((here / "cues.json").read_text())
+video = pathlib.Path(__file__).resolve().parent.parent
+sheet = json.loads((video / "src" / "timeline.json").read_text())
 CUES, BEAT, T = sheet["cues"], sheet["beat"], sheet["length"]
 BAR, S16 = 4 * BEAT, BEAT / 4
 def when(what): return [c["at"] for c in CUES if c["what"] == what]
@@ -361,7 +361,7 @@ for _ in range(6):
 y = tame(np.tanh(out * g * 0.5) / 0.5, PEAK)
 end = int(0.5 * SR); y[-end:] *= np.linspace(1, 0, end)[:, None] ** 1.4
 def write(name, x):
-    with wave.open(str(here / name), "wb") as w: w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR); w.writeframes((np.clip(x + (rng.random(x.shape) - rng.random(x.shape)) / 65536, -1, 1) * 32767).astype("<i2").tobytes())
+    with wave.open(str(video / "public" / name), "wb") as w: w.setnchannels(2); w.setsampwidth(2); w.setframerate(SR); w.writeframes((np.clip(x + (rng.random(x.shape) - rng.random(x.shape)) / 65536, -1, 1) * 32767).astype("<i2").tobytes())
 write("score.wav", y)
 if "stems" in sys.argv:
     for k in mix: write(f"stem_{k}.wav", np.tanh(mix[k] * LEVEL[k] * (hush * ride)[:, None] * g * 0.8))

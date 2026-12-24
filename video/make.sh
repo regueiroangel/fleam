@@ -1,16 +1,16 @@
 #!/bin/bash
-# Builds the film: scene file, sound, check, render. Needs Arteria, numpy, ffmpeg and build/fleam.
-#   ARTERIA=/path/to/arteria video/make.sh [master.mp4]
+# Builds the film: its data, its sound, the render. Needs Node.js, ffmpeg, Python with numpy, build/fleam, and
+# bench/node_modules (bench/setup.sh).
+#   video/make.sh [master.mp4]
 set -euo pipefail
 cd "$(dirname "$0")"
-A=${ARTERIA:-arteria}
 M=${1:-../build/film.mp4}
-python3 build_film.py       # the times of the sounds
+[ -d node_modules ] || npm ci
+node prepare.mjs
 python3 sound/score.py
-python3 build_film.py       # the scene file, now with its sound
-"$A" check data/film.json
-"$A" render data/film.json -o "$M" --crf 17
+npx tsc
+npx remotion render fleam "$M" --codec=h264 --crf=16 --color-space=bt709 --audio-bitrate=320k --concurrency="${JOBS:-6}"
 # The copy in git is smaller than the one to post.
-ffmpeg -v error -y -i "$M" -c:v libx264 -preset slow -tune animation -crf 26 -pix_fmt yuv420p -c:a copy -movflags +faststart fleam.mp4
-ffmpeg -v error -y -ss 6.7 -i "$M" -frames:v 1 -vf scale=1280:-2 -q:v 3 poster.jpg
+ffmpeg -v error -y -i "$M" -c:v libx264 -preset slow -crf 25 -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart fleam.mp4
+ffmpeg -v error -y -ss 2.9 -i "$M" -frames:v 1 -vf scale=1280:-2 -q:v 3 poster.jpg
 ls -l "$M" fleam.mp4 poster.jpg
