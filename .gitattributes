@@ -3,3 +3,8 @@
 tests/fixtures/** -text linguist-vendored
 core/names_gen.blood linguist-generated
 bench/package-lock.json linguist-generated
+
+# Installers and build scripts: GitHub should not count them.
+*.iss linguist-detectable=false
+*.ps1 linguist-detectable=false
+*.sh linguist-detectable=false
